@@ -15,15 +15,36 @@ on:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
 
+permissions:
+  contents: read
+
 jobs:
   deploy:
     name: Deploy to WordPress.org SVN
     runs-on: ubuntu-latest
     environment: wordpress-org
+    permissions:
+      contents: write # creates/updates the GitHub release for a tag run
 
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Guard the deploy ref
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "push" ]; then
+            git fetch --no-tags origin main --depth=1
+            if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+              echo "::error::Tag $GITHUB_REF does not point at a commit on main; refusing to deploy."
+              exit 1
+            fi
+          elif [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "::error::Manual deploy is only allowed from main (got ${GITHUB_REF})."
+            exit 1
+          fi
 
       - name: Prepare plugin folder
         run: |
