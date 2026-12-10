@@ -2286,7 +2286,7 @@ class GF_Chip extends GFPaymentAddOn {
 		foreach ( $this->get_due_subscription_entries() as $entry ) {
 			++$summary['checked'];
 
-			$result = GF_Chip_Renewals::charge( $entry );
+			$result = GF_Chip_Renewals::charge( $entry, (bool) rgar( $entry, '_chip_force' ) );
 
 			switch ( rgar( $result, 'status' ) ) {
 				case 'charged':
@@ -2325,6 +2325,51 @@ class GF_Chip extends GFPaymentAddOn {
 	 * @return array Result with a status of charged|failed|skipped|expired.
 	 */
 	public function charge_renewal( $entry, $force = false, $any_time = false ) {
+		$entry_id = rgar( $entry, 'id' );
+
+		// Take the per-entry lock BEFORE deciding anything. Deciding first and
+		// locking afterwards let two overlapping runs both see the same due
+		// cycle and both charge it: the second waited for the first to finish,
+		// then charged the stale plan it had already computed.
+		$lock = 'chip_gf_renewal_' . $entry_id;
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- MySQL advisory lock, same pattern the callback path uses.
+		$acquired = $GLOBALS['wpdb']->get_var( $GLOBALS['wpdb']->prepare( 'SELECT GET_LOCK(%s, 5)', $lock ) );
+
+		if ( '1' !== (string) $acquired ) {
+			$this->log_debug( __METHOD__ . "(): could not acquire the renewal lock for entry #{$entry_id}; skipping." );
+			return array(
+				'status' => 'skipped',
+				'note'   => '',
+			);
+		}
+
+		try {
+			// Re-read under the lock. The entry handed to us was read before
+			// the lock existed, so its schedule, counter and token may already
+			// have moved.
+			foreach ( array( 'chip_recurring_token', 'chip_sub_next_payment', 'chip_sub_due_anchor', 'chip_sub_status', 'chip_sub_retry_count', 'chip_sub_remaining', 'chip_sub_amount', 'chip_subscription_id', 'chip_payment_id' ) as $meta_key ) {
+				$entry[ $meta_key ] = gform_get_meta( $entry_id, $meta_key );
+			}
+
+			return $this->charge_renewal_locked( $entry, $force, $any_time );
+		} finally {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- releasing the advisory lock above.
+			$GLOBALS['wpdb']->get_results( $GLOBALS['wpdb']->prepare( 'SELECT RELEASE_LOCK(%s)', $lock ) );
+		}
+	}
+
+	/**
+	 * Charges one subscription while holding the per-entry renewal lock.
+	 *
+	 * @see charge_renewal() — it acquires the lock, re-reads the entry and
+	 *      calls this method.
+	 *
+	 * @param array $entry    Entry with chip_sub_* meta flattened in.
+	 * @param bool  $force    Attempt a charge even when on-hold.
+	 * @param bool  $any_time Charge before the scheduled date.
+	 * @return array Result with a status of charged|failed|skipped|expired.
+	 */
+	private function charge_renewal_locked( $entry, $force = false, $any_time = false ) {
 		$entry_id = rgar( $entry, 'id' );
 
 		$form = GFAPI::get_form( rgar( $entry, 'form_id' ) );
@@ -2415,17 +2460,13 @@ class GF_Chip extends GFPaymentAddOn {
 		}
 
 		// Advance now: everything below may fail without the customer being
-		// charged twice on a later run.
+		// charged twice on a later run. The due anchor follows the claim, so a
+		// retry for THIS cycle is still measured from the date it was due.
 		if ( null !== $plan['claim'] ) {
 			gform_update_meta( $entry_id, 'chip_sub_next_payment', $plan['claim'], $form_id );
+			gform_update_meta( $entry_id, 'chip_sub_due_anchor', $plan['claim'], $form_id );
 		}
 		gform_update_meta( $entry_id, 'chip_sub_remaining', $plan['remaining'], $form_id );
-
-		// Claim the subscription with a lock so two concurrent cron runs
-		// cannot both charge it.
-		$lock = 'chip_gf_renewal_' . $entry_id;
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- MySQL advisory lock, same pattern the callback path already uses.
-		$GLOBALS['wpdb']->get_results( $GLOBALS['wpdb']->prepare( 'SELECT GET_LOCK(%s, 5)', $lock ) );
 
 		$credentials = $this->get_credentials_for_feed( $feed );
 		$chip        = GF_CHIP_API::get_instance( $credentials['secret_key'], $credentials['brand_id'] );
@@ -2448,8 +2489,6 @@ class GF_Chip extends GFPaymentAddOn {
 		);
 
 		if ( ! is_array( $purchase ) || empty( $purchase['id'] ) ) {
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- releasing the advisory lock above.
-			$GLOBALS['wpdb']->get_results( $GLOBALS['wpdb']->prepare( 'SELECT RELEASE_LOCK(%s)', $lock ) );
 			// Nothing was created, so there is no purchase id to report: the
 			// failure is the create response itself.
 			return $this->handle_renewal_failure( $entry, $feed, '', $purchase, $plan, $any_time );
@@ -2458,9 +2497,6 @@ class GF_Chip extends GFPaymentAddOn {
 		$renewal_purchase_id = (string) $purchase['id'];
 
 		$result = $chip->charge_recurring( $renewal_purchase_id, $token );
-
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- releasing the advisory lock above.
-		$GLOBALS['wpdb']->get_results( $GLOBALS['wpdb']->prepare( 'SELECT RELEASE_LOCK(%s)', $lock ) );
 
 		if ( ! is_array( $result ) || empty( $result['id'] ) ) {
 			return $this->handle_renewal_failure( $entry, $feed, $renewal_purchase_id, $result, $plan, $any_time );
@@ -2537,6 +2573,10 @@ class GF_Chip extends GFPaymentAddOn {
 
 		if ( null === $plan['claim'] ) {
 			gform_update_meta( $entry_id, 'chip_sub_status', 'expired', $form_id );
+			// No further cycle is due. Leaving the past date behind kept this
+			// entry inside the cron's due query for ever.
+			gform_delete_meta( $entry_id, 'chip_sub_next_payment' );
+			gform_delete_meta( $entry_id, 'chip_sub_due_anchor' );
 			$this->add_note(
 				$entry_id,
 				esc_html__( 'Final subscription payment collected. Subscription complete.', 'chip-for-gravity-forms' ),
@@ -2672,9 +2712,13 @@ class GF_Chip extends GFPaymentAddOn {
 		gform_update_meta( $entry_id, 'chip_sub_retry_count', $retry_count, $form_id );
 
 		// The installment was consumed by the pre-charge advance. Give it
-		// back, or the customer is billed fewer times than agreed.
-		$remaining = GF_Chip_Renewals::restore_installment(
-			gform_get_meta( $entry_id, 'chip_sub_remaining' )
+		// back, or the customer is billed fewer times than agreed. On the last
+		// installment of a finite plan the stored 0 means "finished", not
+		// "unlimited", so it must come back as 1.
+		$final_cycle = ( null === rgar( $plan, 'claim' ) );
+		$remaining   = GF_Chip_Renewals::restore_installment(
+			gform_get_meta( $entry_id, 'chip_sub_remaining' ),
+			$final_cycle
 		);
 		gform_update_meta( $entry_id, 'chip_sub_remaining', $remaining, $form_id );
 
@@ -2713,7 +2757,10 @@ class GF_Chip extends GFPaymentAddOn {
 		// every earlier attempt, while action was still possible.
 		if ( null === $next ) {
 			gform_update_meta( $entry_id, 'chip_sub_status', 'expired', $form_id );
-			gform_update_meta( $entry_id, 'chip_sub_next_payment', '', $form_id );
+			// Delete the date instead of writing ''. An empty string still
+			// satisfies `meta_value <= now`, so expired entries stayed in the
+			// cron's due query forever and crowded out live subscriptions.
+			gform_delete_meta( $entry_id, 'chip_sub_next_payment' );
 
 			$this->add_note(
 				$entry_id,
@@ -2773,9 +2820,12 @@ class GF_Chip extends GFPaymentAddOn {
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- cron due-query over the entry meta table; the result must be current, so caching would be incorrect.
 		$entry_ids = $wpdb->get_col(
 			$wpdb->prepare(
-				"SELECT DISTINCT entry_id FROM {$wpdb->prefix}gf_entry_meta
-				 WHERE meta_key = %s AND meta_value <= %s
+				"SELECT DISTINCT m.entry_id FROM {$wpdb->prefix}gf_entry_meta m
+				 INNER JOIN {$wpdb->prefix}gf_entry_meta s
+					ON s.entry_id = m.entry_id AND s.meta_key = %s AND s.meta_value IN ( 'active', 'on-hold' )
+				 WHERE m.meta_key = %s AND m.meta_value <= %s
 				 LIMIT %d",
+				'chip_sub_status',
 				'chip_sub_next_payment',
 				gmdate( 'Y-m-d H:i:s' ),
 				GF_Chip_Renewals::BATCH_SIZE
@@ -2799,8 +2849,16 @@ class GF_Chip extends GFPaymentAddOn {
 				$entry[ $key ] = gform_get_meta( (int) $entry_id, $key );
 			}
 
-			if ( GF_Chip_Renewals::is_due( $entry, gmdate( 'Y-m-d H:i:s' ) ) ) {
-				$entries[] = $entry;
+			// An on-hold subscription is in the dunning ladder: the failure
+			// wrote the retry date into chip_sub_next_payment, so it becomes a
+			// charge candidate again when that date arrives. Without this the
+			// ladder never ran — only an operator pressing Retry could advance
+			// it — and a single decline stopped the subscription for ever.
+			$force = 'on-hold' === self::get_subscription_state( $entry );
+
+			if ( GF_Chip_Renewals::is_due( $entry, gmdate( 'Y-m-d H:i:s' ), $force ) ) {
+				$entry['_chip_force'] = $force;
+				$entries[]            = $entry;
 			}
 		}
 

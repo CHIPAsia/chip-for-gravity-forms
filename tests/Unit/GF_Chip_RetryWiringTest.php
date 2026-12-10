@@ -138,11 +138,11 @@ class GF_Chip_RetryWiringTest extends TestCase {
 		$scheduled = gform_get_meta( $entry_id, 'chip_sub_next_payment' );
 
 		// The distinguishing assertion: anchored on the MISS (2026-09-01), the
-		// first failure schedules the +3d rung. handle_renewal_failure()
-		// increments the counter before consulting the ladder, so offset index
-		// 1 applies for attempt 1.
+		// first failure schedules the +1d rung. The count passed to the ladder
+		// is 1-based (it includes the attempt that just failed), which is the
+		// rung the old indexing skipped.
 		$this->assertSame(
-			'2026-09-04 00:00:00',
+			'2026-09-02 00:00:00',
 			$scheduled,
 			'the retry must be anchored on the missed date'
 		);
