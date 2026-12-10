@@ -650,13 +650,37 @@ class GF_Chip_Card_Update_Page {
 		gform_update_meta( $entry_id, 'chip_sub_status', $plan['status'], $form_id );
 		gform_update_meta( $entry_id, 'chip_sub_retry_count', $plan['retry_count'], $form_id );
 
+		$app = GF_Chip::get_instance();
+
 		if ( $plan['settled'] && GF_Chip_Card_Update_Flow::collected_payment( $purchase ) ) {
 			gform_update_meta( $entry_id, 'chip_sub_last_payment', gmdate( 'Y-m-d H:i:s' ), $form_id );
+
+			// Record the money the same way the renewal path does. Without this
+			// the entry's transaction_id still named the previous purchase, so
+			// the Refund button refunded a different transaction from the one
+			// that holds the money.
+			$amount = isset( $purchase['purchase']['total'] ) ? ( (int) $purchase['purchase']['total'] ) / 100 : 0;
+			$live   = GFAPI::get_entry( $entry_id );
+
+			if ( is_array( $live ) ) {
+				$live['transaction_id'] = (string) $purchase['id'];
+				$live['payment_amount'] = $amount;
+				$live['payment_date']   = gmdate( 'Y-m-d H:i:s' );
+				GFAPI::update_entry( $live );
+			}
+
+			$app->insert_transaction(
+				$entry_id,
+				'payment',
+				(string) $purchase['id'],
+				$amount,
+				true,
+				(string) $purchase['id']
+			);
 		}
 
 		gform_delete_meta( $entry_id, 'chip_card_update_settling' );
 
-		$app = GF_Chip::get_instance();
 		$app->add_note(
 			$entry_id,
 			sprintf(

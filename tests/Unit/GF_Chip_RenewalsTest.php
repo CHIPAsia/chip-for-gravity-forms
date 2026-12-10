@@ -385,10 +385,28 @@ class GF_Chip_RenewalsTest extends TestCase {
 			'the due-query must not charge early'
 		);
 		$this->assertStringContainsString(
-			'GF_Chip_Renewals::is_due( $entry, gmdate( \'Y-m-d H:i:s\' ) )',
+			'GF_Chip_Renewals::is_due( $entry, gmdate( \'Y-m-d H:i:s\' ), $force )',
 			$source,
-			'the cron must use the plain due check'
+			'the cron must use the plain due check (with the on-hold retry flag)'
 		);
+	}
+
+	/**
+	 * A failed LAST instalment of a finite plan must come back as 1.
+	 *
+	 * The counter is 0 at that point ("finished"), and 0 also means
+	 * "unlimited", so leaving it there turned the plan into an unlimited one
+	 * and the retry billed the card for ever.
+	 */
+	public function test_a_failed_final_instalment_is_restored(): void {
+		$this->assertSame( 1, GF_Chip_Renewals::restore_installment( 0, true ) );
+	}
+
+	/**
+	 * An unlimited plan keeps its 0; restoring must not make it finite.
+	 */
+	public function test_an_unlimited_plan_stays_unlimited(): void {
+		$this->assertSame( 0, GF_Chip_Renewals::restore_installment( 0, false ) );
 	}
 
 	public function test_compare_datetime_orders_correctly(): void {
