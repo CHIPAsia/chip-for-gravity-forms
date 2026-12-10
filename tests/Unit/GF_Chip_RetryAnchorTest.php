@@ -178,14 +178,18 @@ class GF_Chip_RetryAnchorTest extends TestCase {
 
 	/**
 	 * The ladder advances through 1 / 3 / 5 days, then exhausts.
+	 *
+	 * The count is 1-based: the caller passes the attempt that just failed, so
+	 * attempt 1 is the +1d rung. The old 0-based indexing skipped that rung
+	 * and lost one retry.
 	 */
 	public function test_next_attempt_walks_the_ladder_then_exhausts(): void {
 		$plan = array( 'due_anchor' => '2026-09-01 00:00:00' );
 
-		$this->assertSame( '2026-09-02 00:00:00', GF_Chip_Renewals::next_attempt_from_plan( $plan, 0 ) );
-		$this->assertSame( '2026-09-04 00:00:00', GF_Chip_Renewals::next_attempt_from_plan( $plan, 1 ) );
-		$this->assertSame( '2026-09-06 00:00:00', GF_Chip_Renewals::next_attempt_from_plan( $plan, 2 ) );
-		$this->assertNull( GF_Chip_Renewals::next_attempt_from_plan( $plan, 3 ), 'ladder exhausted after 3' );
+		$this->assertSame( '2026-09-02 00:00:00', GF_Chip_Renewals::next_attempt_from_plan( $plan, 1 ) );
+		$this->assertSame( '2026-09-04 00:00:00', GF_Chip_Renewals::next_attempt_from_plan( $plan, 2 ) );
+		$this->assertSame( '2026-09-06 00:00:00', GF_Chip_Renewals::next_attempt_from_plan( $plan, 3 ) );
+		$this->assertNull( GF_Chip_Renewals::next_attempt_from_plan( $plan, 4 ), 'ladder exhausted after 3' );
 	}
 
 	/**

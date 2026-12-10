@@ -196,6 +196,14 @@ if ( ! class_exists( 'GF_Chip_Test_Meta' ) ) {
 		public static $due_ids = array();
 
 		/**
+		 * Whether GET_LOCK succeeds. A test sets this false to prove the charge
+		 * path refuses to run without the lock.
+		 *
+		 * @var bool
+		 */
+		public static $lock_available = true;
+
+		/**
 		 * Every prepared query, in order.
 		 *
 		 * @var array
@@ -218,8 +226,9 @@ if ( ! class_exists( 'GF_Chip_Test_Meta' ) ) {
 		 * @return void
 		 */
 		public static function reset() {
-			self::$due_ids = array();
-			self::$queries = array();
+			self::$due_ids        = array();
+			self::$queries        = array();
+			self::$lock_available = true;
 		}
 
 		/**
@@ -244,6 +253,18 @@ if ( ! class_exists( 'GF_Chip_Test_Meta' ) ) {
 		 */
 		public function get_var( $query = '' ) {
 			self::$queries[] = $query;
+
+			// Emulate MySQL's advisory lock. Returning 0 for every query made
+			// the renewal charge path unreachable from a test: the new
+			// lock-first ordering correctly refuses to charge when it cannot
+			// acquire the lock.
+			if ( false !== stripos( $query, 'GET_LOCK' ) ) {
+				return self::$lock_available ? 1 : 0;
+			}
+
+			if ( false !== stripos( $query, 'RELEASE_LOCK' ) ) {
+				return 1;
+			}
 
 			return 0;
 		}
