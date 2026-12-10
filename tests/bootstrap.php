@@ -78,8 +78,28 @@ if ( ! function_exists( 'absint' ) ) {
 	}
 }
 
-if ( ! function_exists( 'rgempty' ) ) {
+if ( ! function_exists( 'wp_generate_password' ) ) {
 	/**
+	 * Mirrors WordPress' wp_generate_password() closely enough for the
+	 * callback/confirmation tokens: random, URL-safe, no special characters.
+	 *
+	 * @param int  $length              Length.
+	 * @param bool $special_chars       Include special characters.
+	 * @param bool $extra_special_chars Unused.
+	 * @return string
+	 */
+	function wp_generate_password( $length = 12, $special_chars = true, $extra_special_chars = false ) {
+		unset( $special_chars, $extra_special_chars );
+		$chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+		$out   = '';
+		for ( $i = 0; $i < (int) $length; $i++ ) {
+			$out .= $chars[ random_int( 0, strlen( $chars ) - 1 ) ];
+		}
+		return $out;
+	}
+}
+
+if ( ! function_exists( 'rgempty' ) ) {	/**
 	 * Mirrors Gravity Forms' rgempty(): true when the key is absent or the
 	 * value is empty-ish. Used by the stub of core's start_subscription()
 	 * to decide whether a subscription_start_date was supplied.

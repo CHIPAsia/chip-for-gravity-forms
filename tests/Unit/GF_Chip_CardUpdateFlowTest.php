@@ -366,6 +366,17 @@ class GF_Chip_CardUpdateFlowTest extends TestCase {
 	}
 
 	/**
+	 * `pending` is an unpaid purchase: an abandoned or cancelled checkout must
+	 * not settle the subscription, burn the link or reset the dunning ladder.
+	 */
+	public function test_pending_purchase_is_not_complete(): void {
+		$pending = array( 'id' => 'pur_1', 'status' => 'pending' );
+
+		$this->assertFalse( GF_Chip_Card_Update_Flow::is_completed( $pending ) );
+		$this->assertFalse( GF_Chip_Card_Update_Flow::collected_payment( $pending ) );
+	}
+
+	/**
 	 * Only a paid purchase counts as collected.
 	 */
 	public function test_only_paid_counts_as_collected(): void {

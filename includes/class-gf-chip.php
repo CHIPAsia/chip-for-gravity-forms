@@ -487,7 +487,7 @@ class GF_Chip extends GFPaymentAddOn {
 			update_option( 'gf_chip_global_error_code', '' );
 			$company_uid = $chip->get_company_uid();
 			if ( is_string( $company_uid ) && '' !== $company_uid ) {
-				update_option( 'gf_chip_public_key_' . $company_uid, $public_key, false );
+				$this->remember_company_public_key( $brand_id, $company_uid, $public_key );
 			}
 			$this->log_debug( __METHOD__ . '(): Global keys validated successfully.' );
 		} elseif ( is_array( $public_key ) && ! empty( $public_key['__all__'] ) && is_array( $public_key['__all__'] ) ) {
@@ -531,8 +531,53 @@ class GF_Chip extends GFPaymentAddOn {
 		}
 		$company_uid = $chip->get_company_uid();
 		if ( is_string( $company_uid ) && '' !== $company_uid ) {
-			update_option( 'gf_chip_public_key_' . $company_uid, $public_key, false );
+			$this->remember_company_public_key( $brand_id, $company_uid, $public_key );
 		}
+	}
+
+	/**
+	 * Stores a company's webhook public key, and retires the key of the
+	 * company this brand was configured with before.
+	 *
+	 * A webhook key is a credential-derived trust anchor. Rotating a leaked
+	 * secret key, or pointing a form at another account, must revoke the old
+	 * account's ability to sign webhooks — otherwise the removed principal
+	 * keeps a working trust anchor for the life of the install.
+	 *
+	 * @param string $brand_id    Brand ID.
+	 * @param string $company_uid Company UID returned by CHIP.
+	 * @param string $public_key  PEM public key.
+	 */
+	private function remember_company_public_key( $brand_id, $company_uid, $public_key ) {
+		$map = get_option( 'gf_chip_company_map', array() );
+		$map = is_array( $map ) ? $map : array();
+
+		$brand_key = (string) $brand_id;
+		$previous  = isset( $map[ $brand_key ] ) ? (string) $map[ $brand_key ] : '';
+
+		if ( '' !== $previous && $previous !== (string) $company_uid ) {
+			delete_option( 'gf_chip_public_key_' . $previous );
+			$this->log_debug( __METHOD__ . '(): retired webhook key for previous company ' . $previous . '.' );
+		}
+
+		$map[ $brand_key ] = (string) $company_uid;
+
+		update_option( 'gf_chip_company_map', $map, false );
+		update_option( 'gf_chip_public_key_' . $company_uid, $public_key, false );
+	}
+
+	/**
+	 * Company UID this brand was last validated against, when known.
+	 *
+	 * @param string $brand_id Brand ID.
+	 * @return string Company UID or an empty string.
+	 */
+	public static function get_company_id_for_brand( $brand_id ) {
+		$map = get_option( 'gf_chip_company_map', array() );
+		$map = is_array( $map ) ? $map : array();
+		$key = (string) $brand_id;
+
+		return isset( $map[ $key ] ) ? (string) $map[ $key ] : '';
 	}
 
 	/**
@@ -1552,6 +1597,7 @@ class GF_Chip extends GFPaymentAddOn {
 		$redirect_url_args = array(
 			'callback' => $this->_slug,
 			'entry_id' => $entry_id,
+			'chip_cb'  => $this->get_callback_token( (int) $entry_id, (int) rgar( $form, 'id' ) ),
 		);
 
 		$params = array(
@@ -1615,6 +1661,13 @@ class GF_Chip extends GFPaymentAddOn {
 
 		// Store chip payment id.
 		gform_update_meta( $entry_id, 'chip_payment_id', rgar( $payment, 'id' ), rgar( $form, 'id' ) );
+
+		// Record which company this purchase belongs to, so a webhook signed by
+		// another merchant configured on this site cannot settle this entry.
+		$company_id = self::get_company_id_for_brand( $brand_id );
+		if ( '' !== $company_id ) {
+			gform_update_meta( $entry_id, 'chip_company_id', $company_id, rgar( $form, 'id' ) );
+		}
 
 		// Add note.
 		$note  = esc_html__( 'Customer was redirected to the payment page. ', 'chip-for-gravity-forms' );
@@ -1716,6 +1769,15 @@ class GF_Chip extends GFPaymentAddOn {
 		$entry_id = intval( rgget( 'entry_id' ) );
 		$this->log_debug( 'Started ' . __METHOD__ . '(): for entry id #' . $entry_id );
 
+		// The browser callback is unauthenticated by design. Without this
+		// check anyone who guesses a sequential entry id can drive the
+		// endpoint: read that entry's payment state, obtain its confirmation
+		// link, and cancel a failed purchase.
+		if ( ! $this->is_valid_callback_request( $entry_id ) ) {
+			$this->log_debug( __METHOD__ . '(): rejected callback without a valid payer token for entry #' . $entry_id );
+			return null;
+		}
+
 		$entry           = GFAPI::get_entry( $entry_id );
 		$submission_feed = $this->get_payment_feed( $entry );
 
@@ -1781,6 +1843,15 @@ class GF_Chip extends GFPaymentAddOn {
 
 		$public_key = is_string( $company_id ) && '' !== $company_id ? get_option( 'gf_chip_public_key_' . $company_id, '' ) : '';
 		$public_key = is_string( $public_key ) ? str_replace( '\n', "\n", $public_key ) : '';
+
+		// A webhook may only speak for the company that owns this entry. Without
+		// this, any company whose key was ever stored here could settle the
+		// entry by naming itself in the payload.
+		$expected_company = (string) gform_get_meta( $entry_id, 'chip_company_id' );
+		if ( '' !== $public_key && '' !== $expected_company && (string) $company_id !== $expected_company ) {
+			$this->log_debug( __METHOD__ . "(): payer company {$company_id} does not match entry #{$entry_id} company {$expected_company}; falling back to the API." );
+			$public_key = '';
+		}
 
 		if ( '' !== $public_key ) {
 			$signature_b64 = isset( $_SERVER['HTTP_X_SIGNATURE'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_SIGNATURE'] ) ) : '';
@@ -1944,8 +2015,15 @@ class GF_Chip extends GFPaymentAddOn {
 			esc_html__( ' to redirect to the confirmation page', 'chip-for-gravity-forms' )
 		);
 
-		// Redirect user automatically.
-		echo '<script>window.location.replace(\'' . esc_url_raw( $url ) . '\')</script>';
+		// Redirect user automatically. wp_json_encode() is the correct
+		// encoding for a JavaScript string: esc_url_raw() keeps the
+		// apostrophe, so a source_url containing one would end the string
+		// and run as script on this origin.
+		printf(
+			'<script>window.location.replace(%s)</script>',
+			// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- wp_json_encode() encodes the value for this JavaScript string context.
+			wp_json_encode( $url )
+		);
 		$this->log_debug( 'End of ' . __METHOD__ . '(): for entry id: #' . $callback_action['entry_id'] );
 	}
 
@@ -2001,12 +2079,110 @@ class GF_Chip extends GFPaymentAddOn {
 			'form_id'         => $form_id,
 		);
 
-		$redirect_url_args['hash'] = wp_hash( implode( $redirect_url_args ) );
+		$redirect_url_args['hash'] = self::build_confirmation_hash(
+			(int) $entry['id'],
+			(int) $form_id,
+			$this->get_confirmation_nonce( (int) $entry['id'], (int) $form_id )
+		);
 
 		return add_query_arg(
 			$redirect_url_args,
 			rgar( $entry, 'source_url' )
 		);
+	}
+
+	/**
+	 * Returns (creating it when needed) the per-entry nonce bound into the
+	 * confirmation hash.
+	 *
+	 * The hash used to be wp_hash( 'true' . entry_id . form_id ), which every
+	 * holder of an entry id could recompute. The nonce makes the value
+	 * unguessable, so knowing an entry id is no longer enough to read that
+	 * entry's confirmation page.
+	 *
+	 * @param int $entry_id Entry ID.
+	 * @param int $form_id  Form ID.
+	 * @return string
+	 */
+	private function get_confirmation_nonce( $entry_id, $form_id ) {
+		$nonce = (string) gform_get_meta( $entry_id, 'chip_confirmation_nonce' );
+
+		if ( '' === $nonce ) {
+			$nonce = wp_generate_password( 32, false );
+			gform_update_meta( $entry_id, 'chip_confirmation_nonce', $nonce, $form_id );
+		}
+
+		if ( '' === (string) gform_get_meta( $entry_id, 'chip_confirmation_expiry' ) ) {
+			/**
+			 * Filters how long a confirmation link stays valid.
+			 *
+			 * @param int $seconds Lifetime in seconds.
+			 */
+			$lifetime = (int) apply_filters( 'gf_chip_confirmation_link_lifetime', 7 * DAY_IN_SECONDS );
+			gform_update_meta( $entry_id, 'chip_confirmation_expiry', time() + max( 0, $lifetime ), $form_id );
+		}
+
+		return $nonce;
+	}
+
+	/**
+	 * Builds the confirmation hash over a delimited payload.
+	 *
+	 * The fields are separated so that (entry 12, form 3) and (entry 1,
+	 * form 23) no longer produce the same value.
+	 *
+	 * @param int    $entry_id Entry ID.
+	 * @param int    $form_id  Form ID.
+	 * @param string $nonce    Per-entry confirmation nonce.
+	 * @return string
+	 */
+	private static function build_confirmation_hash( $entry_id, $form_id, $nonce ) {
+		return wp_hash( 'chip_confirmation|' . (int) $entry_id . '|' . (int) $form_id . '|' . (string) $nonce );
+	}
+
+	/**
+	 * Returns the per-entry callback token, creating it when needed.
+	 *
+	 * CHIP echoes the success/failure/cancel URLs back verbatim, so the token
+	 * travels with the payer's browser. It is what proves that a callback
+	 * request belongs to a payer of this entry instead of to anyone who can
+	 * guess a sequential entry id.
+	 *
+	 * @param int $entry_id Entry ID.
+	 * @param int $form_id  Form ID.
+	 * @return string
+	 */
+	private function get_callback_token( $entry_id, $form_id ) {
+		$token = (string) gform_get_meta( $entry_id, 'chip_callback_token' );
+
+		if ( '' === $token ) {
+			$token = wp_generate_password( 32, false );
+			gform_update_meta( $entry_id, 'chip_callback_token', $token, $form_id );
+		}
+
+		return $token;
+	}
+
+	/**
+	 * Whether a browser callback request carries this entry's callback token.
+	 *
+	 * Entries created before the token existed have none stored; those are
+	 * left to the status check against CHIP so an in-flight payment is not
+	 * lost on upgrade.
+	 *
+	 * @param int $entry_id Entry ID.
+	 * @return bool
+	 */
+	private function is_valid_callback_request( $entry_id ) {
+		$stored = (string) gform_get_meta( $entry_id, 'chip_callback_token' );
+
+		if ( '' === $stored ) {
+			return true;
+		}
+
+		$provided = (string) rgget( 'chip_cb' );
+
+		return '' !== $provided && hash_equals( $stored, $provided );
 	}
 
 	/**
@@ -2017,17 +2193,56 @@ class GF_Chip extends GFPaymentAddOn {
 			return;
 		}
 
-		$entry_id = sanitize_key( rgget( 'entry_id' ) );
-		$form_id  = sanitize_key( rgget( 'form_id' ) );
+		// The page renders one customer's submitted data, so it must never be
+		// served from a page cache or indexed.
+		nocache_headers();
+		if ( ! defined( 'DONOTCACHEPAGE' ) ) {
+			define( 'DONOTCACHEPAGE', true );
+		}
+
+		$entry_id = absint( rgget( 'entry_id' ) );
+		$form_id  = absint( rgget( 'form_id' ) );
 		$this->log_debug( __METHOD__ . '(): confirmation page for entry id: #' . $entry_id );
 
-		if ( rgget( 'hash' ) !== wp_hash( 'true' . $entry_id . $form_id ) ) {
-			$this->log_debug( __METHOD__ . '(): wp_hash failure for entry id: #' . $entry_id );
+		$nonce = (string) gform_get_meta( $entry_id, 'chip_confirmation_nonce' );
+		if ( '' === $nonce ) {
+			$this->log_debug( __METHOD__ . '(): no confirmation nonce for entry id: #' . $entry_id );
+			return;
+		}
+
+		$expiry = (int) gform_get_meta( $entry_id, 'chip_confirmation_expiry' );
+		if ( $expiry > 0 && time() > $expiry ) {
+			$this->log_debug( __METHOD__ . '(): confirmation link expired for entry id: #' . $entry_id );
+			return;
+		}
+
+		$expected = self::build_confirmation_hash( $entry_id, $form_id, $nonce );
+		if ( ! hash_equals( $expected, (string) rgget( 'hash' ) ) ) {
+			$this->log_debug( __METHOD__ . '(): hash failure for entry id: #' . $entry_id );
 			return;
 		}
 
 		$form  = GFAPI::get_form( $form_id );
 		$entry = GFAPI::get_entry( $entry_id );
+
+		if ( ! is_array( $form ) || ! is_array( $entry ) ) {
+			return;
+		}
+
+		// The signed pair must describe one entry: a link for another form
+		// must not render this entry.
+		if ( (string) rgar( $entry, 'form_id' ) !== (string) $form_id ) {
+			$this->log_debug( __METHOD__ . '(): entry #' . $entry_id . ' does not belong to form #' . $form_id );
+			return;
+		}
+
+		// A refunded, cancelled or failed payment no longer has a confirmation
+		// page to show, whatever link the holder kept.
+		$payment_status = (string) rgar( $entry, 'payment_status' );
+		if ( in_array( $payment_status, array( 'Refunded', 'Cancelled', 'Failed' ), true ) ) {
+			$this->log_debug( __METHOD__ . '(): entry #' . $entry_id . ' is ' . $payment_status . ', not showing confirmation' );
+			return;
+		}
 
 		if ( ! class_exists( 'GFFormDisplay' ) ) {
 			require_once GFCommon::get_base_path() . '/form_display.php';
@@ -2977,12 +3192,25 @@ class GF_Chip extends GFPaymentAddOn {
 	public function chip_refund_payment() {
 		check_admin_referer( 'gf_chip_refund_payment', 'gf_chip_refund_payment' );
 
+		// The nonce only proves the request came from this user's browser. It
+		// is not authority to move money: require the plugin capability, and
+		// check the entry rather than trusting the posted entryId.
+		if ( ! $this->current_user_can_any( $this->_capabilities_form_settings ) ) {
+			esc_html_e( 'You do not have permission to refund payments.', 'chip-for-gravity-forms' );
+			die();
+		}
+
 		if ( defined( 'GF_CHIP_DISABLE_REFUND_PAYMENT' ) ) {
 			esc_html_e( 'Refund feature has been disabled by administrators.', 'chip-for-gravity-forms' );
 			die();
 		}
 
 		$entry_id = absint( rgpost( 'entryId' ) );
+
+		if ( ! $this->is_payment_gateway( $entry_id ) ) {
+			esc_html_e( 'This entry was not paid with CHIP.', 'chip-for-gravity-forms' );
+			die();
+		}
 
 		$entry = GFAPI::get_entry( $entry_id );
 		$feed  = $this->get_payment_feed( $entry );
@@ -2999,9 +3227,41 @@ class GF_Chip extends GFPaymentAddOn {
 			die();
 		}
 
-		$chip       = GF_CHIP_API::get_instance( $secret_key, $brand_id );
-		$payment_id = rgar( $entry, 'transaction_id' );
-		$payment    = $chip->refund_payment( $payment_id, array() );
+		// Refunds are a one-way operation on a paid entry. Refuse anything the
+		// UI would not have offered, which also stops a replay after the first
+		// refund has moved the status away from Paid/Active.
+		if ( ! self::should_render_refund_ui( $entry ) ) {
+			esc_html_e( 'This payment cannot be refunded.', 'chip-for-gravity-forms' );
+			die();
+		}
+
+		$payment_id = (string) rgar( $entry, 'transaction_id' );
+		if ( '' === $payment_id ) {
+			esc_html_e( 'This payment cannot be refunded.', 'chip-for-gravity-forms' );
+			die();
+		}
+
+		// Serialise refunds per purchase so a double click or two operators
+		// cannot both send a full refund for the same transaction.
+		$lock_name = 'chip_gf_refund_' . $payment_id;
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- MySQL advisory lock, same pattern the callback path uses.
+		$GLOBALS['wpdb']->get_results( $GLOBALS['wpdb']->prepare( 'SELECT GET_LOCK(%s, 5)', $lock_name ) );
+
+		// Re-read under the lock: the first request may have refunded it between
+		// the check above and this point.
+		$entry      = GFAPI::get_entry( $entry_id );
+		$re_read_ok = self::should_render_refund_ui( $entry );
+
+		$chip    = GF_CHIP_API::get_instance( $secret_key, $brand_id );
+		$payment = $re_read_ok ? $chip->refund_payment( $payment_id, array() ) : null;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- releasing the advisory lock above.
+		$GLOBALS['wpdb']->get_results( $GLOBALS['wpdb']->prepare( 'SELECT RELEASE_LOCK(%s)', $lock_name ) );
+
+		if ( ! $re_read_ok ) {
+			esc_html_e( 'This payment cannot be refunded.', 'chip-for-gravity-forms' );
+			die();
+		}
 
 		if ( ! is_array( $payment ) || ! array_key_exists( 'id', $payment ) ) {
 			$this->log_debug( __METHOD__ . '(): Refund API error. Response: ' . wp_json_encode( $payment ) );
