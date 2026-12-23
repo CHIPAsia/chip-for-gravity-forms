@@ -76,6 +76,13 @@ class GF_Chip_Renewals {
 	const BLOCKED_NOT_YET_DUE = 'not_yet_due';
 
 	/**
+	 * The card-network retry cap has been reached for the rolling window.
+	 *
+	 * @var string
+	 */
+	const BLOCKED_NETWORK_CAP = 'network_cap';
+
+	/**
 	 * Maximum charges attempted for one subscription inside the window.
 	 *
 	 * Visa and Mastercard cap retries per card per 30 days and levy penalty
@@ -237,6 +244,14 @@ class GF_Chip_Renewals {
 			return self::BLOCKED_NO_SCHEDULE;
 		}
 
+		$attempts = self::attempts_in_window(
+			self::parse_attempts( rgar( $entry, 'chip_sub_network_attempts' ) ),
+			self::now_timestamp( $now )
+		);
+		if ( self::network_cap_reached( $attempts ) ) {
+			return self::BLOCKED_NETWORK_CAP;
+		}
+
 		// An early charge is deliberate, so the schedule is not consulted.
 		// This is the ONLY condition $any_time skips: everything above still
 		// applies, so an early charge cannot resurrect a dead subscription or
@@ -287,6 +302,89 @@ class GF_Chip_Renewals {
 	 */
 	public static function network_cap_reached( $attempts_in_window ) {
 		return (int) $attempts_in_window >= self::NETWORK_MAX_ATTEMPTS;
+	}
+
+	/**
+	 * Normalises stored attempt timestamps into an integer list.
+	 *
+	 * @param mixed $value Array or JSON string from entry meta.
+	 * @return int[]
+	 */
+	public static function parse_attempts( $value ) {
+		if ( is_string( $value ) && '' !== trim( $value ) ) {
+			$decoded = json_decode( $value, true );
+			$value   = is_array( $decoded ) ? $decoded : array();
+		}
+		if ( ! is_array( $value ) ) {
+			return array();
+		}
+
+		$out = array();
+		foreach ( $value as $timestamp ) {
+			if ( is_numeric( $timestamp ) && (int) $timestamp > 0 ) {
+				$out[] = (int) $timestamp;
+			}
+		}
+
+		return array_values( $out );
+	}
+
+	/**
+	 * Counts attempts inside the rolling card-network window.
+	 *
+	 * @param array $attempts     Attempt timestamps.
+	 * @param int   $now          Current unix timestamp.
+	 * @param int   $window_days  Window length in days.
+	 * @return int
+	 */
+	public static function attempts_in_window( $attempts, $now, $window_days = self::NETWORK_WINDOW_DAYS ) {
+		$cutoff = (int) $now - ( max( 1, (int) $window_days ) * self::SECONDS_PER_DAY );
+
+		return count(
+			array_filter(
+				self::parse_attempts( $attempts ),
+				function ( $timestamp ) use ( $cutoff ) {
+					return $timestamp > $cutoff;
+				}
+			)
+		);
+	}
+
+	/**
+	 * Records one attempt and prunes entries outside the rolling window.
+	 *
+	 * @param mixed $attempts    Existing array or JSON string.
+	 * @param int   $now         Current unix timestamp.
+	 * @param int   $window_days Window length in days.
+	 * @return int[]
+	 */
+	public static function record_attempt( $attempts, $now, $window_days = self::NETWORK_WINDOW_DAYS ) {
+		$now    = (int) $now;
+		$cutoff = $now - ( max( 1, (int) $window_days ) * self::SECONDS_PER_DAY );
+		$out    = array();
+
+		foreach ( self::parse_attempts( $attempts ) as $timestamp ) {
+			if ( $timestamp > $cutoff ) {
+				$out[] = $timestamp;
+			}
+		}
+
+		$out[] = $now;
+		sort( $out );
+
+		return array_values( $out );
+	}
+
+	/**
+	 * Parses a stored UTC datetime into a timestamp.
+	 *
+	 * @param string $now UTC 'Y-m-d H:i:s'.
+	 * @return int
+	 */
+	private static function now_timestamp( $now ) {
+		$timestamp = self::to_timestamp( (string) $now );
+
+		return false === $timestamp ? time() : $timestamp;
 	}
 
 	/**

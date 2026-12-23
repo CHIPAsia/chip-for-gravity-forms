@@ -325,6 +325,8 @@ class GF_Chip_Card_Update {
 		// return page settling twice must not persist into it.
 		gform_delete_meta( $entry_id, GF_Chip_Card_Update_Page::META_RETURN_SETTLED );
 		gform_delete_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_PURCHASE );
+		gform_delete_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_CHECKOUT );
+		gform_delete_meta( $entry_id, 'chip_card_update_settling' );
 
 		return add_query_arg(
 			array(
@@ -439,7 +441,7 @@ class GF_Chip_Card_Update {
 	public static function hydrate( $entry ) {
 		$entry_id = rgar( $entry, 'id' );
 
-		foreach ( array( 'chip_recurring_token', 'chip_sub_next_payment', 'chip_sub_status', 'chip_sub_retry_count', 'chip_sub_amount', 'chip_payment_id', 'chip_subscription_id' ) as $key ) {
+		foreach ( array( 'chip_recurring_token', 'chip_sub_next_payment', 'chip_sub_due_anchor', 'chip_sub_status', 'chip_sub_retry_count', 'chip_sub_remaining', 'chip_sub_amount', 'chip_payment_id', 'chip_subscription_id' ) as $key ) {
 			$entry[ $key ] = gform_get_meta( $entry_id, $key );
 		}
 

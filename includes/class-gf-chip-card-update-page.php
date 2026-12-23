@@ -531,38 +531,88 @@ class GF_Chip_Card_Update_Page {
 			home_url( '/' )
 		);
 
-		$params = GF_Chip_Card_Update_Flow::build_purchase_params(
-			array(
-				'amount_cents' => $view['amount_cents'],
-				'currency'     => self::resolve_currency( $entry ),
-				'entry_id'     => $entry_id,
-				'return_url'   => $return_url,
-				'brand_id'     => $credentials['brand_id'],
-				// CHIP requires the customer on the create call. Both are
-				// read from the entry, never from the request.
-				'email'        => $recipient,
-				'full_name'    => self::resolve_customer_name( $entry ),
-			)
-		);
+		$client = GF_Chip_API::get_instance( $credentials['secret_key'], $credentials['brand_id'] );
 
-		$client   = GF_Chip_API::get_instance( $credentials['secret_key'], $credentials['brand_id'] );
-		$response = $client->create_payment( $params );
+		// Serialise starts per entry and reuse a live purchase. Without this
+		// two clicks/tabs can each create a payable purchase for the same
+		// outstanding cycle, and the first abandoned checkout stays orphaned.
+		$lock_name = 'chip_gf_card_update_start_' . $entry_id;
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- MySQL advisory lock, same pattern the renewal path uses.
+		$acquired = $GLOBALS['wpdb']->get_var( $GLOBALS['wpdb']->prepare( 'SELECT GET_LOCK(%s, 5)', $lock_name ) );
+		$checkout = '';
+		$error    = '';
 
-		if ( ! is_array( $response ) || empty( $response['checkout_url'] ) ) {
-			GF_Chip::get_instance()->log_debug( __METHOD__ . '(): no checkout_url for entry #' . $entry_id );
-			self::render_error( 'checkout' );
-			return;
+		if ( '1' !== (string) $acquired ) {
+			$error = 'busy';
+		} else {
+			try {
+				$existing_id       = (string) gform_get_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_PURCHASE );
+				$existing_checkout = (string) gform_get_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_CHECKOUT );
+				$existing_settling = (string) gform_get_meta( $entry_id, 'chip_card_update_settling' );
+				$same_purpose      = ( $view['settling'] ? '1' : '0' ) === $existing_settling;
+
+				if ( '' !== $existing_id && '' !== $existing_checkout && $same_purpose ) {
+					$existing = $client->get_payment( $existing_id );
+
+					if ( is_array( $existing ) && isset( $existing['status'] ) && in_array( (string) $existing['status'], array( 'pending', 'created' ), true ) ) {
+						$checkout = $existing_checkout;
+					} elseif ( ! is_array( $existing ) ) {
+						$error = 'checkout';
+					} else {
+						gform_delete_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_PURCHASE );
+						gform_delete_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_CHECKOUT );
+						gform_delete_meta( $entry_id, 'chip_card_update_settling' );
+					}
+				} elseif ( '' !== $existing_id ) {
+					gform_delete_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_PURCHASE );
+					gform_delete_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_CHECKOUT );
+					gform_delete_meta( $entry_id, 'chip_card_update_settling' );
+				}
+
+				if ( '' === $checkout && '' === $error ) {
+					$params = GF_Chip_Card_Update_Flow::build_purchase_params(
+						array(
+							'amount_cents' => $view['amount_cents'],
+							'currency'     => self::resolve_currency( $entry ),
+							'entry_id'     => $entry_id,
+							'return_url'   => $return_url,
+							'brand_id'     => $credentials['brand_id'],
+							// CHIP requires the customer on the create call. Both are
+							// read from the entry, never from the request.
+							'email'        => $recipient,
+							'full_name'    => self::resolve_customer_name( $entry ),
+						)
+					);
+
+					$response = $client->create_payment( $params );
+
+					if ( ! is_array( $response ) || empty( $response['checkout_url'] ) ) {
+						GF_Chip::get_instance()->log_debug( __METHOD__ . '(): no checkout_url for entry #' . $entry_id );
+						$error = 'checkout';
+					} else {
+						// Remember which entry and link this purchase belongs to, so the
+						// return trip can be matched without trusting a request parameter.
+						gform_update_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_PURCHASE, $response['id'] );
+						gform_update_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_CHECKOUT, (string) $response['checkout_url'] );
+						gform_update_meta( $entry_id, 'chip_card_update_settling', $view['settling'] ? '1' : '0' );
+						$checkout = (string) $response['checkout_url'];
+					}
+				}
+			} finally {
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- releasing the advisory lock above.
+				$GLOBALS['wpdb']->get_results( $GLOBALS['wpdb']->prepare( 'SELECT RELEASE_LOCK(%s)', $lock_name ) );
+			}
 		}
 
-		// Remember which entry and link this purchase belongs to, so the
-		// return trip can be matched without trusting a request parameter.
-		gform_update_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_PURCHASE, $response['id'] );
-		gform_update_meta( $entry_id, 'chip_card_update_settling', $view['settling'] ? '1' : '0' );
+		if ( '' !== $error ) {
+			self::render_error( $error );
+			return;
+		}
 
 		// The checkout is on CHIP's own host, which wp_safe_redirect() blocks by
 		// default. Rather than reaching for wp_redirect() and losing the guard,
 		// the gateway host is allowlisted for exactly this redirect.
-		$checkout_host = wp_parse_url( $response['checkout_url'], PHP_URL_HOST );
+		$checkout_host = wp_parse_url( $checkout, PHP_URL_HOST );
 
 		if ( is_string( $checkout_host ) && '' !== $checkout_host ) {
 			$allow = function ( $hosts ) use ( $checkout_host ) {
@@ -572,7 +622,7 @@ class GF_Chip_Card_Update_Page {
 			};
 
 			add_filter( 'allowed_redirect_hosts', $allow );
-			wp_safe_redirect( $response['checkout_url'] );
+			wp_safe_redirect( $checkout );
 			remove_filter( 'allowed_redirect_hosts', $allow );
 			exit;
 		}
@@ -677,9 +727,27 @@ class GF_Chip_Card_Update_Page {
 				true,
 				(string) $purchase['id']
 			);
+
+			// Consume the cycle this settlement paid for and move the renewal
+			// schedule forward, otherwise cron charges the same cycle again.
+			$schedule = GF_Chip_Card_Update_Flow::plan_schedule_after_settlement( $entry, $feed );
+
+			$plan['status'] = $schedule['status'];
+			gform_update_meta( $entry_id, 'chip_sub_status', $schedule['status'], $form_id );
+			gform_update_meta( $entry_id, 'chip_sub_remaining', $schedule['remaining'], $form_id );
+
+			if ( 'expired' === $schedule['status'] ) {
+				gform_delete_meta( $entry_id, 'chip_sub_next_payment' );
+				gform_delete_meta( $entry_id, 'chip_sub_due_anchor' );
+			} elseif ( null !== $schedule['next_payment'] ) {
+				gform_update_meta( $entry_id, 'chip_sub_next_payment', $schedule['next_payment'], $form_id );
+				gform_update_meta( $entry_id, 'chip_sub_due_anchor', $schedule['due_anchor'], $form_id );
+			}
 		}
 
 		gform_delete_meta( $entry_id, 'chip_card_update_settling' );
+		gform_delete_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_PURCHASE );
+		gform_delete_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_CHECKOUT );
 
 		$app->add_note(
 			$entry_id,
@@ -803,9 +871,13 @@ class GF_Chip_Card_Update_Page {
 			GF_Chip::get_instance()->log_debug( 'Card update page rejected: ' . $reason );
 		}
 
+		$explanation = 'busy' === $reason
+			? 'Your payment page is already being prepared. Please wait a moment and try again.'
+			: 'This link is no longer valid. It may have expired or already been used. Please contact the site owner for a new one.';
+
 		$view = array(
-			'heading'      => 'Link not valid',
-			'explanation'  => 'This link is no longer valid. It may have expired or already been used. Please contact the site owner for a new one.',
+			'heading'      => 'busy' === $reason ? 'One moment' : 'Link not valid',
+			'explanation'  => $explanation,
 			'button_label' => '',
 		);
 
