@@ -263,6 +263,88 @@ class GF_Chip_AuditResidualsTest extends TestCase {
 	}
 
 	/**
+	 * An in-flight pre-token entry may still complete through its legacy URL.
+	 *
+	 * Existing merchants upgrading mid-checkout must not lose the confirmation
+	 * of a paid purchase, but they must not get the confirmation URL/hash or
+	 * allow a fail action from the old unauthenticated URL either.
+	 */
+	public function test_recent_in_flight_legacy_callback_completes_only_when_paid(): void {
+		$entry_id = 607;
+		$this->stage_entry( $entry_id );
+		GFAPI::set_entry(
+			array(
+				'id'             => $entry_id,
+				'form_id'        => 1,
+				'currency'       => 'MYR',
+				'payment_status' => 'Processing',
+				'date_created'   => gmdate( 'Y-m-d H:i:s' ),
+				'source_url'     => 'https://example.com/',
+			)
+		);
+		gform_update_meta( $entry_id, 'chip_payment_id', 'pay_legacy' );
+		$_GET = array( 'entry_id' => $entry_id );
+
+		$status = 'paid';
+		WP_Mock::userFunction( 'wp_remote_request' )->andReturnUsing(
+			function () use ( &$status ) {
+				return array(
+					'body' => wp_json_encode(
+						array(
+							'id'       => 'pay_legacy',
+							'status'   => $status,
+							'purchase' => array( 'total' => 1000 ),
+						)
+					),
+				);
+			}
+		);
+
+		$addon  = $this->make_addon();
+		$action = $addon->callback();
+
+		$this->assertIsArray( $action );
+		$this->assertSame( 'complete_payment', $action['type'] );
+
+		// A non-paid legacy callback is refused: no fail/cancel from a guessed id.
+		$status = 'pending';
+		$this->assertNull( $addon->callback() );
+	}
+
+	/**
+	 * Old or already-paid pre-token entries are not accepted by the legacy path.
+	 */
+	public function test_legacy_callback_rejects_paid_or_stale_entries(): void {
+		$entry_id = 608;
+		$this->stage_entry( $entry_id );
+		GFAPI::set_entry(
+			array(
+				'id'             => $entry_id,
+				'form_id'        => 1,
+				'currency'       => 'MYR',
+				'payment_status' => 'Paid',
+				'date_created'   => gmdate( 'Y-m-d H:i:s' ),
+			)
+		);
+		gform_update_meta( $entry_id, 'chip_payment_id', 'pay_legacy' );
+		$_GET = array( 'entry_id' => $entry_id );
+
+		$addon = $this->make_addon();
+		$this->assertNull( $addon->callback(), 'paid legacy entries must not emit their confirmation' );
+
+		GFAPI::set_entry(
+			array(
+				'id'             => $entry_id,
+				'form_id'        => 1,
+				'currency'       => 'MYR',
+				'payment_status' => 'Processing',
+				'date_created'   => gmdate( 'Y-m-d H:i:s', time() - ( 31 * 86400 ) ),
+			)
+		);
+		$this->assertNull( $addon->callback(), 'stale legacy entries fall outside the 30-day grace' );
+	}
+
+	/**
 	 * A valid token still reaches the gateway and returns the action.
 	 */
 	public function test_callback_accepts_valid_token_end_to_end(): void {

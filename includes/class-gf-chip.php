@@ -1965,6 +1965,8 @@ class GF_Chip extends GFPaymentAddOn {
 			return null;
 		}
 
+		$is_legacy_callback = '' === (string) gform_get_meta( $entry_id, 'chip_callback_token' );
+
 		$entry           = GFAPI::get_entry( $entry_id );
 		$submission_feed = $this->get_payment_feed( $entry );
 
@@ -1990,6 +1992,13 @@ class GF_Chip extends GFPaymentAddOn {
 
 		$action = $this->build_callback_action_from_chip_payment( $payment_id, $entry_id, $chip_payment );
 		if ( null === $action ) {
+			return null;
+		}
+
+		// The legacy compatibility path may only complete a genuinely paid
+		// purchase; it must never drive fail/cancel actions or reveal state.
+		if ( $is_legacy_callback && 'complete_payment' !== (string) rgar( $action, 'type' ) ) {
+			$this->log_debug( __METHOD__ . '(): ignoring non-paid legacy callback for entry #' . $entry_id );
 			return null;
 		}
 
@@ -2216,7 +2225,17 @@ class GF_Chip extends GFPaymentAddOn {
 			$form_id  = $entry['form_id'];
 
 			$message = __( ' Payment successful. ', 'chip-for-gravity-forms' );
-			$url     = $this->get_confirmation_url( $entry, $form_id );
+
+			if ( '' === (string) gform_get_meta( $entry_id, 'chip_callback_token' ) ) {
+				// Legacy callback: never emit a confirmation URL/hash that the
+				// old unauthenticated entry-id URL could be used to harvest.
+				$url = (string) rgar( $entry, 'source_url' );
+				if ( '' === $url || ! filter_var( $url, FILTER_VALIDATE_URL ) ) {
+					$url = home_url( '/' );
+				}
+			} else {
+				$url = $this->get_confirmation_url( $entry, $form_id );
+			}
 		} else {
 			$submission_feed = $this->get_payment_feed( $entry );
 			$cancel_url      = rgars( $submission_feed, 'meta/cancelUrl' );
@@ -2400,12 +2419,51 @@ class GF_Chip extends GFPaymentAddOn {
 		$stored = (string) gform_get_meta( $entry_id, 'chip_callback_token' );
 
 		if ( '' === $stored ) {
-			return false;
+			// Pre-token entries are the one upgrade path: a payment created by
+			// an older version has no chip_cb in its callback URL. Allow only
+			// a recent, still-in-flight entry so an upgrade does not strand a
+			// buyer; the callback path below still refuses any non-paid result
+			// for these entries and post_callback withholds the confirmation
+			// URL, so a guessed entry id cannot leak PII or cancel a payment.
+			return $this->is_legacy_callback_compatible( $entry_id );
 		}
 
 		$provided = (string) rgget( 'chip_cb' );
 
 		return '' !== $provided && hash_equals( $stored, $provided );
+	}
+
+	/**
+	 * Whether an entry predating chip_callback_token is an in-flight purchase
+	 * that may still use its legacy callback URL.
+	 *
+	 * @param int $entry_id Entry ID.
+	 * @return bool
+	 */
+	private function is_legacy_callback_compatible( $entry_id ) {
+		$entry = GFAPI::get_entry( $entry_id );
+
+		if ( ! is_array( $entry ) ) {
+			return false;
+		}
+
+		$status = (string) rgar( $entry, 'payment_status' );
+		if ( ! in_array( $status, array( 'Processing', 'Pending', 'Pending Payment' ), true ) ) {
+			return false;
+		}
+
+		if ( '' === (string) gform_get_meta( $entry_id, 'chip_payment_id' ) ) {
+			return false;
+		}
+
+		$created    = (string) rgar( $entry, 'date_created' );
+		$created_ts = '' !== $created ? strtotime( $created . ' UTC' ) : false;
+
+		if ( false === $created_ts ) {
+			return false;
+		}
+
+		return $created_ts >= time() - ( 30 * 86400 );
 	}
 
 	/**
