@@ -245,7 +245,10 @@ class GF_Chip_Card_Update_Flow {
 
 		$status = isset( $purchase['status'] ) ? (string) $purchase['status'] : '';
 
-		return in_array( $status, array( 'paid', 'pending_charge', 'pending' ), true );
+		// `pending` is a purchase that has been created but not paid. Treating
+		// it as complete let an abandoned or cancelled checkout settle the
+		// subscription, burn the link and reset the dunning ladder.
+		return in_array( $status, array( 'paid', 'pending_charge' ), true );
 	}
 
 	/**

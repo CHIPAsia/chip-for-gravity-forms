@@ -625,6 +625,15 @@ class GF_Chip_Card_Update_Page {
 		$plan         = GF_Chip_Card_Update_Flow::plan_settlement( $purchase, $was_settling );
 		$form_id      = rgar( $entry, 'form_id' );
 
+		// Re-apply the eligibility rule the start path applies. The link is a
+		// capability that can outlive the state it was issued for, and writing
+		// `active` here would revive a subscription the merchant cancelled.
+		if ( in_array( GF_Chip::get_subscription_state( $entry ), array( 'cancelled', 'expired' ), true ) ) {
+			GF_Chip_Card_Update::consume_link( $entry_id );
+			self::render_error( 'subscription is no longer eligible' );
+			return;
+		}
+
 		// The old token must be revoked at CHIP before we drop our only
 		// reference to it, or it stays live with nothing tracking it.
 		$old_purchase = (string) rgar( $entry, 'chip_payment_id' );

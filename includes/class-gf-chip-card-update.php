@@ -439,7 +439,7 @@ class GF_Chip_Card_Update {
 	public static function hydrate( $entry ) {
 		$entry_id = rgar( $entry, 'id' );
 
-		foreach ( array( 'chip_recurring_token', 'chip_sub_next_payment', 'chip_sub_status', 'chip_sub_retry_count', 'chip_sub_amount' ) as $key ) {
+		foreach ( array( 'chip_recurring_token', 'chip_sub_next_payment', 'chip_sub_status', 'chip_sub_retry_count', 'chip_sub_amount', 'chip_payment_id', 'chip_subscription_id' ) as $key ) {
 			$entry[ $key ] = gform_get_meta( $entry_id, $key );
 		}
 
