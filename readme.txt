@@ -3,7 +3,7 @@ Contributors: chipasia, wanzulnet
 Tags: chip, gravity forms, payment, fpx, payment gateway
 Requires at least: 6.3
 Tested up to: 7.1
-Stable tag: 1.5.0
+Stable tag: 1.6.0
 Requires PHP: 7.4
 License: GPLv3
 License URI: http://www.gnu.org/licenses/gpl-3.0.html
@@ -58,19 +58,18 @@ Integrate your Gravity Forms with CHIP as documented in our [API Documentation](
 
 == Changelog ==
 
-= 1.5.0 2026-09-25 =
-* Added - The **CHIP Subscriptions** screen is now a real WordPress list table, with search, bulk actions, screen options for hiding columns, sortable columns and pagination, instead of a hand-built table.
-* Added - A **Charge now** action that collects a subscription's next payment before it is due, for support cases such as a customer asking to pay early. It asks for confirmation first, because it charges the stored card outside the normal schedule, and it leaves the billing schedule, the installments and the retry ladder untouched.
-* Fixed - A failed renewal no longer sends two emails. The built-in dunning email now stands down when a notification you configured will send for the same event, so a notification on **Subscription Payment Failed** is the only email the customer receives.
-* Fixed - A failure that exhausts the retry ladder no longer announces two events in one run, so a notification on both **Subscription Payment Failed** and **Subscription Expired** will not double up.
-* Fixed - The built-in dunning email is no longer sent once a subscription has expired, where the update-card link it carried had already stopped working. Customers are emailed on the retry attempts before that, while their card can still be updated.
-* Fixed - **Retry now** names the actual reason it collected nothing, instead of listing every possibility and leaving you to guess. A subscription that is merely not yet due is told its next payment date, and is offered **Charge now** instead of a retry that cannot work.
-* Fixed - The subscription actions (**Send update-card link**, retry, cancel) are gated on the same capability as the page that offers them, so they no longer answer "You are not allowed to do that." for administrators and Gravity Forms users, who carry `gform_full_access` rather than the granular settings capability.
-* Fixed - The Screen Options column preferences on the subscriptions screen are honoured, so hiding a column sticks instead of being silently reset on the next page load.
-* Fixed - A subscription row links to its own entry, rather than to a form entry url that did not exist.
-* Fixed - **Send update-card link** reports whether the email actually left, instead of reporting success even when the address was refused or the send failed.
-* Changed - Documented how to customise subscription emails: the `{chip_update_card_link}` merge tag, the three subscription notification events, the plugin's filters, and the Gravity Forms hooks for changing the design, the subject or the sender.
-* Changed - Updated to the PHPUnit configuration schema that CI actually runs, so a passing suite no longer reports a deprecation on every run.
+= 1.6.0 2026-12-23 =
+* Security - Hardened the payment callback: new purchases require a per-entry callback token, confirmation links use a delimited hash with a nonce and expiry, confirmation pages are non-cacheable, and callback redirect output is safely encoded.
+* Security - Webhooks are bound to the company that owns the entry's current feed credentials; rotating, clearing or switching credentials and deleting a feed now revoke the old company's stored signing key. Webhook bodies are limited to 1 MiB before decoding.
+* Security - Refund actions now check the plugin capability and refundable entry state, and hold a per-purchase advisory lock through the gateway refund call and entry update. Card-update settlement re-checks eligibility before writing state.
+* Security - Deployments only publish reviewed `main` commits, workflow tokens use least privilege, and CI actions/Composer/Python tooling are pinned to exact revisions.
+* Fixed - Renewal charging now takes the per-entry lock before reading or advancing the schedule, re-reads meta under the lock, and skips safely when the lock is busy; failed final installments restore the last installment instead of becoming unlimited.
+* Fixed - The renewal cron selects only active/on-hold subscriptions before applying its limit, retries on-hold subscriptions when their retry date arrives, keeps the original due anchor across retries, and uses the 1-day first rung of the dunning ladder.
+* Fixed - A `pending_charge` renewal now stores its purchase id and is settled by its callback; the rolling card-network attempt cap (15 attempts in 30 days) is enforced, and card-network attempts are recorded.
+* Fixed - Card-update starts are serialised per entry and reuse a live checkout, preventing duplicate payable purchases; settling an overdue cycle now advances the renewal schedule (or expires on the final installment) and records the collected transaction against the entry.
+* Fixed - Cancelled and expired subscriptions cannot be reactivated or have a card token re-stored by a replayed paid callback.
+* Changed - Existing merchants upgrading from 1.5.0 keep working: pre-token in-flight entries can still complete a paid callback within a 30-day grace window, but non-paid legacy callbacks are refused and no confirmation URL/hash is emitted for that path. Existing subscription entries fall back to their current feed settings when older meta is absent.
+* Changed - Added regression and end-to-end test coverage for the security residuals, renewal pending-charge settlement and upgrade callback path.
 
 [See changelog for all versions](https://github.com/CHIPAsia/chip-for-gravity-forms/releases).
 
