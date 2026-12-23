@@ -523,6 +523,26 @@ class GF_Chip_RenewalChargeTest extends TestCase {
 	}
 
 	/**
+	 * A run that cannot take the per-entry lock must not charge.
+	 *
+	 * The lock used to be taken after the due decision and the schedule
+	 * advance, and its result was ignored, so two overlapping runs both
+	 * charged the same cycle. This pins the ordering: no lock, no charge.
+	 */
+	public function test_the_charge_is_skipped_when_the_lock_cannot_be_acquired(): void {
+		$entry_id = 987;
+		$this->stage_due_subscription( $entry_id );
+
+		GF_Chip_Test_WPDB::$lock_available = false;
+
+		$addon  = $this->make_addon();
+		$result = $addon->charge_renewal( $this->entry( $entry_id ) );
+
+		$this->assertSame( 'skipped', $result['status'] );
+		$this->assertSame( array(), $this->requests, 'no purchase may be created without the lock' );
+	}
+
+	/**
 	 * A GF_Chip instance with only the credential lookup replaced.
 	 *
 	 * @return GF_Chip

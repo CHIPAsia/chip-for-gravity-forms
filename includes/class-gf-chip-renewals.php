@@ -139,9 +139,12 @@ class GF_Chip_Renewals {
 	 * not match core's anyway.
 	 *
 	 * @param array $entry Entry with chip_sub_* meta flattened in.
+	 * @param bool  $force Attempt a charge even when the subscription is
+	 *                     on-hold. The cron sets it only for an on-hold entry
+	 *                     whose stored retry date has arrived.
 	 * @return array Result with a status of charged|failed|skipped|expired.
 	 */
-	public static function charge( $entry ) {
+	public static function charge( $entry, $force = false ) {
 		$chip = GF_Chip::get_instance();
 
 		if ( null === $chip ) {
@@ -151,7 +154,7 @@ class GF_Chip_Renewals {
 			);
 		}
 
-		return $chip->charge_renewal( $entry );
+		return $chip->charge_renewal( $entry, $force );
 	}
 
 	// -----------------------------------------------------------------
@@ -299,7 +302,7 @@ class GF_Chip_Renewals {
 	 * API, this decision does not.
 	 *
 	 * @param array $plan        A plan_renewal() result.
-	 * @param int   $retry_count Failed attempts so far, including this one.
+	 * @param int   $retry_count Failed attempts so far, INCLUDING this one (1-based).
 	 * @return string|null UTC datetime, or null when the ladder is exhausted.
 	 */
 	public static function next_attempt_from_plan( $plan, $retry_count ) {
@@ -311,7 +314,10 @@ class GF_Chip_Renewals {
 			return null;
 		}
 
-		return self::next_retry_at( $anchor, $retry_count );
+		// The caller counts the attempt that just failed, so the first failure
+		// is 1. The offsets table is 0-based, and indexing it with the 1-based
+		// count skipped the 1-day rung and lost a whole retry.
+		return self::next_retry_at( $anchor, max( 0, (int) $retry_count - 1 ) );
 	}
 
 	/**
@@ -356,14 +362,21 @@ class GF_Chip_Renewals {
 	 * Unlimited plans stay unlimited: restoring 0 must not turn one into a
 	 * finite plan with a single installment.
 	 *
-	 * @param int $remaining Counter value after the failed attempt.
+	 * @param int  $remaining   Counter value after the failed attempt.
+	 * @param bool $final_cycle True when the attempt consumed the LAST
+	 *                          installment of a finite plan. The stored 0 is
+	 *                          then "finished", not "unlimited", and the
+	 *                          installment must come back as 1.
 	 * @return int Counter value to store.
 	 */
-	public static function restore_installment( $remaining ) {
+	public static function restore_installment( $remaining, $final_cycle = false ) {
 		$remaining = (int) $remaining;
 
 		if ( 0 === $remaining ) {
-			return 0;
+			// A finite plan that just consumed its last installment stores 0
+			// before the charge. Leaving it at 0 made apply_cycle() read the
+			// plan as unlimited, so the retry billed the card forever.
+			return $final_cycle ? 1 : 0;
 		}
 
 		return max( 1, $remaining + 1 );
@@ -454,9 +467,15 @@ class GF_Chip_Renewals {
 		}
 
 		// Anchor the cycle on the date that was due, not on "now", so a late
-		// cron run does not drift the billing day forward.
-		$due_date = (string) rgar( $entry, 'chip_sub_next_payment' );
-		$anchor   = self::to_timestamp( $due_date );
+		// cron run does not drift the billing day forward. chip_sub_due_anchor
+		// keeps the original date across retries; without it the failure path
+		// overwrote chip_sub_next_payment with the retry date and every later
+		// cycle moved a few days.
+		$due_date = (string) rgar( $entry, 'chip_sub_due_anchor' );
+		if ( '' === $due_date ) {
+			$due_date = (string) rgar( $entry, 'chip_sub_next_payment' );
+		}
+		$anchor = self::to_timestamp( $due_date );
 
 		if ( false === $anchor ) {
 			return array(
