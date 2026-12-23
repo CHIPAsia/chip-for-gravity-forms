@@ -636,4 +636,59 @@ class GF_Chip_CardUpdateFlowTest extends TestCase {
 			'issue_link must clear the marker so the next journey can settle'
 		);
 	}
+
+	/**
+	 * Settling an overdue cycle consumes it and moves next_payment forward.
+	 */
+	public function test_settlement_advances_the_renewal_schedule(): void {
+		$entry = array(
+			'chip_sub_remaining'    => '3',
+			'chip_sub_due_anchor'   => '2027-02-01 00:00:00',
+			'chip_sub_next_payment' => '2027-01-05 00:00:00',
+		);
+		$feed  = array( 'meta' => array( 'recurringTimes' => '3', 'billingCycle_length' => '1', 'billingCycle_unit' => 'month' ) );
+
+		$plan = GF_Chip_Card_Update_Flow::plan_schedule_after_settlement( $entry, $feed );
+
+		$this->assertSame( 'active', $plan['status'] );
+		$this->assertSame( '2027-02-01 00:00:00', $plan['next_payment'], 'the next cycle must not repeat the settled retry date' );
+		$this->assertSame( 2, $plan['remaining'], 'one installment must be consumed' );
+		$this->assertSame( '2027-02-01 00:00:00', $plan['due_anchor'] );
+	}
+
+	/**
+	 * Settling the final installment expires the subscription.
+	 */
+	public function test_settlement_of_final_installment_expires(): void {
+		$entry = array(
+			'chip_sub_remaining'    => '1',
+			'chip_sub_due_anchor'   => '2027-02-01 00:00:00',
+			'chip_sub_next_payment' => '2027-01-05 00:00:00',
+		);
+		$feed  = array( 'meta' => array( 'recurringTimes' => '1', 'billingCycle_length' => '1', 'billingCycle_unit' => 'month' ) );
+
+		$plan = GF_Chip_Card_Update_Flow::plan_schedule_after_settlement( $entry, $feed );
+
+		$this->assertSame( 'expired', $plan['status'] );
+		$this->assertNull( $plan['next_payment'] );
+		$this->assertSame( 0, $plan['remaining'] );
+	}
+
+	/**
+	 * An unlimited plan stays unlimited and moves to the next cycle.
+	 */
+	public function test_settlement_of_unlimited_plan_advances(): void {
+		$entry = array(
+			'chip_sub_remaining'    => '0',
+			'chip_sub_due_anchor'   => '2027-02-01 00:00:00',
+			'chip_sub_next_payment' => '2027-01-05 00:00:00',
+		);
+		$feed  = array( 'meta' => array( 'recurringTimes' => '0', 'billingCycle_length' => '1', 'billingCycle_unit' => 'month' ) );
+
+		$plan = GF_Chip_Card_Update_Flow::plan_schedule_after_settlement( $entry, $feed );
+
+		$this->assertSame( 'active', $plan['status'] );
+		$this->assertSame( '2027-02-01 00:00:00', $plan['next_payment'] );
+		$this->assertSame( 0, $plan['remaining'] );
+	}
 }

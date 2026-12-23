@@ -15,7 +15,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Prepare plugin folder for CI
         run: |
@@ -29,7 +29,7 @@ jobs:
           # That copy is why this job failed on every run since it was added.
 
       - name: Run Plugin Check
-        uses: wordpress/plugin-check-action@v1
+        uses: wordpress/plugin-check-action@10857da14b6c2246d15402b3e69f777edcf8c12e # v1
         with:
           build-dir: './ci-build/chip-for-gravity-forms'
           exclude-directories: 'vendor,node_modules'

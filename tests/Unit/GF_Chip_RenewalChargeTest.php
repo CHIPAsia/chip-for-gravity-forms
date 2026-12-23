@@ -67,7 +67,46 @@ class GF_Chip_RenewalChargeTest extends TestCase {
 	 */
 	public function tearDown(): void {
 		WP_Mock::tearDown();
+		GF_Chip_Test_WPDB::reset();
 		parent::tearDown();
+	}
+
+	/**
+	 * A pending_charge renewal is settled by its callback.
+	 *
+	 * Before the pending purchase id was stored, the callback matched only
+	 * the original purchase id, so the in-flight cycle could never settle.
+	 */
+	public function test_a_pending_renewal_callback_settles_the_cycle(): void {
+		$entry_id = 78;
+
+		$this->stage_due_subscription( $entry_id );
+		$this->mock_transport( 'pending_charge' );
+
+		$addon = $this->make_addon();
+		$addon->charge_renewal( $this->entry( $entry_id ) );
+
+		$this->assertSame( 'pay_new', (string) gform_get_meta( $entry_id, 'chip_pending_payment_id' ) );
+
+		$entry = $this->entry( $entry_id );
+		$entry['currency'] = 'MYR';
+
+		$addon->complete_payment(
+			$entry,
+			array(
+				'id'             => 'pay_new',
+				'type'           => 'complete_payment',
+				'transaction_id' => 'pay_new',
+				'entry_id'       => $entry_id,
+				'payment_method' => 'visa',
+				'amount'         => '50.00',
+			)
+		);
+
+		$this->assertSame( '', (string) gform_get_meta( $entry_id, 'chip_pending_payment_id' ), 'the pending marker must clear' );
+		$this->assertSame( 'active', (string) gform_get_meta( $entry_id, 'chip_sub_status' ), 'a settled renewal leaves the subscription active' );
+		$this->assertSame( 'pay_new', (string) rgar( GFAPI::get_entry( $entry_id ), 'transaction_id' ), 'the refund target moves to the settled renewal purchase' );
+		$this->assertSame( 'pay_original', (string) gform_get_meta( $entry_id, 'chip_payment_id' ), 'the token owner must not move' );
 	}
 
 	/**
@@ -249,6 +288,19 @@ class GF_Chip_RenewalChargeTest extends TestCase {
 			'0',
 			(string) gform_get_meta( $entry_id, 'chip_sub_retry_count' ),
 			'an in-flight charge must not count as a failed attempt'
+		);
+
+		$this->assertSame(
+			'pay_new',
+			(string) gform_get_meta( $entry_id, 'chip_pending_payment_id' ),
+			'the pending purchase id must be stored so its callback can settle this cycle'
+		);
+
+		$created = $this->body_of_create_call();
+		$this->assertStringContainsString(
+			'chip_cb=',
+			(string) rgar( $created, 'success_callback' ),
+			'the renewal callback URL must carry the entry callback token'
 		);
 	}
 

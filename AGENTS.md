@@ -60,8 +60,10 @@ State lives in entry meta. There is no custom table — transactions go into `gf
 | `chip_sub_amount` | Recurring amount in the smallest currency unit |
 | `chip_sub_remaining` | Installments left, or `0` for unlimited |
 | `chip_sub_retry_count` | Position on the dunning ladder |
+| `chip_sub_network_attempts` | JSON list of token-charge attempt timestamps, capped over a rolling 30-day window |
 | `chip_sub_last_payment` | UTC datetime of the last successful renewal |
 | `chip_dunned_attempt` | Attempt index already emailed, so a retry is not emailed twice |
+| `chip_pending_payment_id` | Purchase id of an in-flight `pending_charge` renewal awaiting its callback |
 | `chip_card_update_signature` / `_expiry` / `_nonce` | The live card-update link |
 
 **`chip_sub_remaining` is read, not just written.** It is resolved through `GF_Chip_Renewals::resolve_remaining()` so a stored value overrides the feed's `recurringTimes`. Re-reading the feed every cycle was a real defect: a 12-installment plan charged forever. The same class of bug appeared twice, so check both sides when changing this.

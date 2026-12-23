@@ -19,6 +19,13 @@ GFForms::include_payment_addon_framework();
 class GF_Chip extends GFPaymentAddOn {
 
 	/**
+	 * Upper bound on a webhook body accepted before signature verification.
+	 *
+	 * @var int
+	 */
+	const MAX_WEBHOOK_BODY_BYTES = 1048576;
+
+	/**
 	 * Singleton instance.
 	 *
 	 * @var GF_Chip|null
@@ -150,6 +157,7 @@ class GF_Chip extends GFPaymentAddOn {
 		parent::init();
 		add_action( 'gform_post_payment_callback', array( $this, 'handle_post_payment_callback' ), 10, 3 );
 		add_action( 'gform_post_save_feed_settings', array( $this, 'maybe_store_public_key_on_feed_save' ), 10, 4 );
+		add_action( 'gform_pre_delete_feed', array( $this, 'maybe_forget_public_key_on_feed_delete' ), 10, 2 );
 	}
 
 	/**
@@ -463,6 +471,16 @@ class GF_Chip extends GFPaymentAddOn {
 		$brand_id   = isset( $settings['brand_id'] ) ? trim( (string) $settings['brand_id'] ) : '';
 		$secret_key = isset( $settings['secret_key'] ) ? trim( (string) $settings['secret_key'] ) : '';
 
+		// Retire the previous global source AND any pre-refs legacy entry for
+		// the brand that was configured before this save. Upgraded installs
+		// only have the old brand → company map; without this, clearing the
+		// global keys leaves the old account's webhook key trusted.
+		$previous_brand = $this->get_previous_global_brand();
+		if ( '' !== $previous_brand ) {
+			$this->forget_company_source( 'legacy:' . $previous_brand );
+		}
+		$this->forget_company_source( 'global' );
+
 		if ( '' === $brand_id || '' === $secret_key ) {
 			update_option( 'gf_chip_global_key_validation', false );
 			update_option( 'gf_chip_global_error_code', '' );
@@ -487,7 +505,7 @@ class GF_Chip extends GFPaymentAddOn {
 			update_option( 'gf_chip_global_error_code', '' );
 			$company_uid = $chip->get_company_uid();
 			if ( is_string( $company_uid ) && '' !== $company_uid ) {
-				$this->remember_company_public_key( $brand_id, $company_uid, $public_key );
+				$this->remember_company_public_key( $brand_id, $company_uid, $public_key, 'global' );
 			}
 			$this->log_debug( __METHOD__ . '(): Global keys validated successfully.' );
 		} elseif ( is_array( $public_key ) && ! empty( $public_key['__all__'] ) && is_array( $public_key['__all__'] ) ) {
@@ -515,55 +533,218 @@ class GF_Chip extends GFPaymentAddOn {
 		if ( ! is_object( $addon ) || ! isset( $addon->_slug ) || $addon->_slug !== $this->_slug ) {
 			return;
 		}
+		$source_key = 'feed:' . (int) $feed_id;
+
 		$configuration_type = isset( $settings['chipConfigurationType'] ) ? $settings['chipConfigurationType'] : '';
 		if ( 'form' !== $configuration_type ) {
+			// The feed may have just been switched to global credentials or
+			// its form credentials cleared. Retire whatever it used before.
+			$this->forget_company_source( $source_key );
 			return;
 		}
 		$brand_id   = isset( $settings['brand_id'] ) ? trim( (string) $settings['brand_id'] ) : '';
 		$secret_key = isset( $settings['secret_key'] ) ? trim( (string) $settings['secret_key'] ) : '';
 		if ( '' === $brand_id || '' === $secret_key ) {
+			$this->forget_company_source( $source_key );
 			return;
 		}
 		$chip       = GF_CHIP_API::get_instance( $secret_key, $brand_id );
 		$public_key = $chip->get_public_key();
 		if ( ! is_string( $public_key ) ) {
+			$this->forget_company_source( $source_key );
 			return;
 		}
 		$company_uid = $chip->get_company_uid();
 		if ( is_string( $company_uid ) && '' !== $company_uid ) {
-			$this->remember_company_public_key( $brand_id, $company_uid, $public_key );
+			$this->remember_company_public_key( $brand_id, $company_uid, $public_key, $source_key );
 		}
 	}
 
 	/**
-	 * Stores a company's webhook public key, and retires the key of the
-	 * company this brand was configured with before.
+	 * Pre-delete feed hook: retire the public key held for the deleted feed.
+	 *
+	 * @param int    $feed_id Feed ID.
+	 * @param object $addon   Add-on instance passed by Gravity Forms.
+	 * @return void
+	 */
+	public function maybe_forget_public_key_on_feed_delete( $feed_id, $addon ) {
+		if ( ! is_object( $addon ) ) {
+			return;
+		}
+
+		$slug = method_exists( $addon, 'get_slug' ) ? (string) $addon->get_slug() : '';
+		if ( '' === $slug && isset( $addon->_slug ) ) {
+			$slug = (string) $addon->_slug;
+		}
+		if ( '' !== $slug && $slug !== $this->_slug ) {
+			return;
+		}
+
+		$this->forget_company_source( 'feed:' . (int) $feed_id );
+	}
+
+	/**
+	 * Returns the source → company/brand reference map.
+	 *
+	 * Older installs only have the brand → company map. Treat each of those
+	 * entries as a legacy source so a later save can retire it without losing
+	 * the keys of other brands until they are explicitly changed.
+	 *
+	 * @return array
+	 */
+	private function get_company_refs() {
+		$refs = get_option( 'gf_chip_company_refs', null );
+
+		if ( is_array( $refs ) ) {
+			return $refs;
+		}
+
+		$map  = get_option( 'gf_chip_company_map', array() );
+		$map  = is_array( $map ) ? $map : array();
+		$refs = array();
+
+		foreach ( $map as $brand => $company ) {
+			if ( '' === (string) $brand || '' === (string) $company ) {
+				continue;
+			}
+			$refs[ 'legacy:' . $brand ] = array(
+				'brand'   => (string) $brand,
+				'company' => (string) $company,
+			);
+		}
+
+		return $refs;
+	}
+
+	/**
+	 * Rebuilds the brand → company map from the live source references.
+	 *
+	 * @param array $refs Source references.
+	 * @return void
+	 */
+	private function sync_company_map( array $refs ) {
+		$map = array();
+
+		foreach ( $refs as $ref ) {
+			if ( ! is_array( $ref ) ) {
+				continue;
+			}
+			$brand   = isset( $ref['brand'] ) ? (string) $ref['brand'] : '';
+			$company = isset( $ref['company'] ) ? (string) $ref['company'] : '';
+			if ( '' !== $brand && '' !== $company ) {
+				$map[ $brand ] = $company;
+			}
+		}
+
+		update_option( 'gf_chip_company_map', $map, false );
+	}
+
+	/**
+	 * Deletes a company's public key when no live source still references it.
+	 *
+	 * @param string $company_uid Company UID.
+	 * @param array  $refs        Live source references after the change.
+	 * @return void
+	 */
+	private function maybe_delete_unused_company_key( $company_uid, array $refs ) {
+		$company_uid = (string) $company_uid;
+		if ( '' === $company_uid ) {
+			return;
+		}
+
+		foreach ( $refs as $ref ) {
+			if ( is_array( $ref ) && isset( $ref['company'] ) && (string) $ref['company'] === $company_uid ) {
+				return;
+			}
+		}
+
+		delete_option( 'gf_chip_public_key_' . $company_uid );
+		$this->log_debug( __METHOD__ . '(): retired webhook key for unused company ' . $company_uid . '.' );
+	}
+
+	/**
+	 * Stores a company's webhook public key for a credential source, and
+	 * retires keys no longer referenced by any active source.
 	 *
 	 * A webhook key is a credential-derived trust anchor. Rotating a leaked
-	 * secret key, or pointing a form at another account, must revoke the old
-	 * account's ability to sign webhooks — otherwise the removed principal
-	 * keeps a working trust anchor for the life of the install.
+	 * secret key, switching brand, clearing credentials, or deleting a feed
+	 * must revoke the old account's ability to sign webhooks — otherwise the
+	 * removed principal keeps a working trust anchor for the life of the
+	 * install.
 	 *
 	 * @param string $brand_id    Brand ID.
 	 * @param string $company_uid Company UID returned by CHIP.
 	 * @param string $public_key  PEM public key.
+	 * @param string $source_key  Stable source key (global or feed:<id>).
+	 * @return void
 	 */
-	private function remember_company_public_key( $brand_id, $company_uid, $public_key ) {
-		$map = get_option( 'gf_chip_company_map', array() );
-		$map = is_array( $map ) ? $map : array();
+	private function remember_company_public_key( $brand_id, $company_uid, $public_key, $source_key = 'global' ) {
+		$refs     = $this->get_company_refs();
+		$previous = isset( $refs[ $source_key ] ) && is_array( $refs[ $source_key ] ) ? $refs[ $source_key ] : array();
 
-		$brand_key = (string) $brand_id;
-		$previous  = isset( $map[ $brand_key ] ) ? (string) $map[ $brand_key ] : '';
-
-		if ( '' !== $previous && $previous !== (string) $company_uid ) {
-			delete_option( 'gf_chip_public_key_' . $previous );
-			$this->log_debug( __METHOD__ . '(): retired webhook key for previous company ' . $previous . '.' );
+		// A real source replaces any legacy brand-only placeholder with the
+		// same brand so its old company can be retired.
+		foreach ( $refs as $key => $ref ) {
+			if ( 0 === strpos( (string) $key, 'legacy:' ) && is_array( $ref ) && isset( $ref['brand'] ) && (string) $ref['brand'] === (string) $brand_id ) {
+				unset( $refs[ $key ] );
+			}
 		}
 
-		$map[ $brand_key ] = (string) $company_uid;
+		$refs[ $source_key ] = array(
+			'brand'   => (string) $brand_id,
+			'company' => (string) $company_uid,
+		);
 
-		update_option( 'gf_chip_company_map', $map, false );
+		update_option( 'gf_chip_company_refs', $refs, false );
+		$this->sync_company_map( $refs );
 		update_option( 'gf_chip_public_key_' . $company_uid, $public_key, false );
+
+		if ( ! empty( $previous['company'] ) && (string) $previous['company'] !== (string) $company_uid ) {
+			$this->maybe_delete_unused_company_key( (string) $previous['company'], $refs );
+		}
+	}
+
+	/**
+	 * Reads the brand configured in the saved plugin settings.
+	 *
+	 * Called before parent::update_plugin_settings() runs, so on a clear or
+	 * brand switch this still returns the brand that was configured.
+	 *
+	 * @return string
+	 */
+	private function get_previous_global_brand() {
+		$slug     = isset( $this->_slug ) && '' !== $this->_slug ? (string) $this->_slug : 'gravityformschip';
+		$settings = get_option( 'gravityformsaddon_' . $slug . '_settings', array() );
+
+		if ( ! is_array( $settings ) || ! isset( $settings['brand_id'] ) ) {
+			return '';
+		}
+
+		return trim( (string) $settings['brand_id'] );
+	}
+
+	/**
+	 * Removes a credential source and retires its key when nothing else uses it.
+	 *
+	 * @param string $source_key Stable source key (global or feed:<id>).
+	 * @return void
+	 */
+	private function forget_company_source( $source_key ) {
+		$refs = $this->get_company_refs();
+
+		if ( ! isset( $refs[ $source_key ] ) ) {
+			return;
+		}
+
+		$previous = $refs[ $source_key ];
+		unset( $refs[ $source_key ] );
+
+		update_option( 'gf_chip_company_refs', $refs, false );
+		$this->sync_company_map( $refs );
+
+		if ( is_array( $previous ) && ! empty( $previous['company'] ) ) {
+			$this->maybe_delete_unused_company_key( (string) $previous['company'], $refs );
+		}
 	}
 
 	/**
@@ -936,11 +1117,20 @@ class GF_Chip extends GFPaymentAddOn {
 	 * @param int    $amount_cents Amount for this cycle, in cents.
 	 * @param string $product_name Line-item label.
 	 * @param string $email        Client email.
-	 * @param string $full_name    Client name.
-	 * @param string $timezone     Purchase timezone.
+	 * @param string $full_name      Client name.
+	 * @param string $timezone       Purchase timezone.
+	 * @param string $callback_token Per-entry callback token for the success URL.
 	 * @return array
 	 */
-	public static function build_renewal_purchase_params( $credentials, $entry, $amount_cents, $product_name, $email, $full_name, $timezone ) {
+	public static function build_renewal_purchase_params( $credentials, $entry, $amount_cents, $product_name, $email, $full_name, $timezone, $callback_token = '' ) {
+		$callback_args = array(
+			'callback' => 'gravityformschip',
+			'entry_id' => rgar( $entry, 'id' ),
+		);
+		if ( '' !== (string) $callback_token ) {
+			$callback_args['chip_cb'] = (string) $callback_token;
+		}
+
 		return array(
 			'creator_agent'    => 'Gravity Forms: ' . ( defined( 'GF_CHIP_MODULE_VERSION' ) ? GF_CHIP_MODULE_VERSION : '' ),
 			'reference'        => (string) rgar( $entry, 'id' ),
@@ -948,10 +1138,7 @@ class GF_Chip extends GFPaymentAddOn {
 			'send_receipt'     => false,
 			'brand_id'         => rgar( $credentials, 'brand_id' ),
 			'success_callback' => add_query_arg(
-				array(
-					'callback' => 'gravityformschip',
-					'entry_id' => rgar( $entry, 'id' ),
-				),
+				$callback_args,
 				home_url( '/' )
 			),
 			'client'           => array(
@@ -1597,7 +1784,7 @@ class GF_Chip extends GFPaymentAddOn {
 		$redirect_url_args = array(
 			'callback' => $this->_slug,
 			'entry_id' => $entry_id,
-			'chip_cb'  => $this->get_callback_token( (int) $entry_id, (int) rgar( $form, 'id' ) ),
+			'chip_cb'  => self::get_callback_token( (int) $entry_id, (int) rgar( $form, 'id' ) ),
 		);
 
 		$params = array(
@@ -1789,8 +1976,13 @@ class GF_Chip extends GFPaymentAddOn {
 
 		$chip = GF_CHIP_API::get_instance( $secret_key, $brand_id );
 
-		// Get CHIP Payment ID.
-		$payment_id = gform_get_meta( $entry_id, 'chip_payment_id' );
+		// Get CHIP Payment ID. A pending_charge renewal has its own purchase
+		// id in chip_pending_payment_id; its callback settles that cycle
+		// instead of the original purchase.
+		$payment_id = (string) gform_get_meta( $entry_id, 'chip_pending_payment_id' );
+		if ( '' === $payment_id ) {
+			$payment_id = (string) gform_get_meta( $entry_id, 'chip_payment_id' );
+		}
 
 		$chip_payment = $chip->get_payment( $payment_id );
 
@@ -1820,8 +2012,28 @@ class GF_Chip extends GFPaymentAddOn {
 	 * @return array|null Action array or null on abort.
 	 */
 	private function process_webhook_callback() {
-		$raw_body = file_get_contents( 'php://input' );
-		$payload  = json_decode( $raw_body, true );
+		$raw_body = file_get_contents( 'php://input', false, null, 0, self::MAX_WEBHOOK_BODY_BYTES + 1 );
+
+		return $this->process_webhook_payload( $raw_body );
+	}
+
+	/**
+	 * Processes a webhook body after the request reader has bounded it.
+	 *
+	 * Split from process_webhook_callback() so the body-size, signature,
+	 * company-binding and pending-renewal rules are testable without a live
+	 * HTTP request.
+	 *
+	 * @param mixed $raw_body Raw POST body.
+	 * @return array|null Action array or null on abort.
+	 */
+	private function process_webhook_payload( $raw_body ) {
+		if ( ! is_string( $raw_body ) || strlen( $raw_body ) > self::MAX_WEBHOOK_BODY_BYTES ) {
+			$this->log_debug( __METHOD__ . '(): Webhook body missing or over size limit.' );
+			return null;
+		}
+
+		$payload = json_decode( $raw_body, true );
 		if ( ! is_array( $payload ) || empty( $payload['id'] ) ) {
 			$this->log_debug( __METHOD__ . '(): Invalid JSON or missing payload id.' );
 			return null;
@@ -1835,20 +2047,30 @@ class GF_Chip extends GFPaymentAddOn {
 			$this->log_debug( __METHOD__ . '(): Missing entry_id in callback params.' );
 			return null;
 		}
-		$stored_payment_id = gform_get_meta( $entry_id, 'chip_payment_id' );
-		if ( (string) $stored_payment_id !== (string) $payment_id ) {
-			$this->log_debug( __METHOD__ . "(): Entry #{$entry_id} chip_payment_id does not match payload id {$payment_id}." );
+		$stored_payment_id  = (string) gform_get_meta( $entry_id, 'chip_payment_id' );
+		$pending_payment_id = (string) gform_get_meta( $entry_id, 'chip_pending_payment_id' );
+		if ( $stored_payment_id !== (string) $payment_id && $pending_payment_id !== (string) $payment_id ) {
+			$this->log_debug( __METHOD__ . "(): Entry #{$entry_id} payment ids do not match payload id {$payment_id}." );
 			return null;
 		}
 
 		$public_key = is_string( $company_id ) && '' !== $company_id ? get_option( 'gf_chip_public_key_' . $company_id, '' ) : '';
 		$public_key = is_string( $public_key ) ? str_replace( '\n', "\n", $public_key ) : '';
 
-		// A webhook may only speak for the company that owns this entry. Without
-		// this, any company whose key was ever stored here could settle the
-		// entry by naming itself in the payload.
-		$expected_company = (string) gform_get_meta( $entry_id, 'chip_company_id' );
-		if ( '' !== $public_key && '' !== $expected_company && (string) $company_id !== $expected_company ) {
+		// A webhook may only speak for the company that owns the entry's
+		// current feed credentials. A key that happens to still exist in
+		// options from a previous brand/feed must not verify this entry.
+		$expected_company = '';
+		$entry            = GFAPI::get_entry( $entry_id );
+		if ( is_array( $entry ) ) {
+			$submission_feed = $this->get_payment_feed( $entry );
+			$credentials     = $this->get_credentials_for_feed( $submission_feed );
+			$brand_id        = isset( $credentials['brand_id'] ) ? (string) $credentials['brand_id'] : '';
+			if ( '' !== $brand_id ) {
+				$expected_company = self::get_company_id_for_brand( $brand_id );
+			}
+		}
+		if ( '' !== $public_key && ( '' === $expected_company || (string) $company_id !== $expected_company ) ) {
 			$this->log_debug( __METHOD__ . "(): payer company {$company_id} does not match entry #{$entry_id} company {$expected_company}; falling back to the API." );
 			$public_key = '';
 		}
@@ -2141,7 +2363,7 @@ class GF_Chip extends GFPaymentAddOn {
 	}
 
 	/**
-	 * Returns the per-entry callback token, creating it when needed.
+	 * Returns (creating on first use) the per-entry callback token.
 	 *
 	 * CHIP echoes the success/failure/cancel URLs back verbatim, so the token
 	 * travels with the payer's browser. It is what proves that a callback
@@ -2152,7 +2374,7 @@ class GF_Chip extends GFPaymentAddOn {
 	 * @param int $form_id  Form ID.
 	 * @return string
 	 */
-	private function get_callback_token( $entry_id, $form_id ) {
+	public static function get_callback_token( $entry_id, $form_id ) {
 		$token = (string) gform_get_meta( $entry_id, 'chip_callback_token' );
 
 		if ( '' === $token ) {
@@ -2166,9 +2388,10 @@ class GF_Chip extends GFPaymentAddOn {
 	/**
 	 * Whether a browser callback request carries this entry's callback token.
 	 *
-	 * Entries created before the token existed have none stored; those are
-	 * left to the status check against CHIP so an in-flight payment is not
-	 * lost on upgrade.
+	 * Every new purchase stores a per-entry token in its success/failure/cancel
+	 * URLs. Pre-upgrade entries have none; failing closed means an old entry
+	 * cannot be driven by someone who merely guesses its sequential id. A
+	 * legacy confirmation link is replaced by the gateway webhook/API path.
 	 *
 	 * @param int $entry_id Entry ID.
 	 * @return bool
@@ -2177,7 +2400,7 @@ class GF_Chip extends GFPaymentAddOn {
 		$stored = (string) gform_get_meta( $entry_id, 'chip_callback_token' );
 
 		if ( '' === $stored ) {
-			return true;
+			return false;
 		}
 
 		$provided = (string) rgget( 'chip_cb' );
@@ -2347,7 +2570,7 @@ class GF_Chip extends GFPaymentAddOn {
 			// Re-read under the lock. The entry handed to us was read before
 			// the lock existed, so its schedule, counter and token may already
 			// have moved.
-			foreach ( array( 'chip_recurring_token', 'chip_sub_next_payment', 'chip_sub_due_anchor', 'chip_sub_status', 'chip_sub_retry_count', 'chip_sub_remaining', 'chip_sub_amount', 'chip_subscription_id', 'chip_payment_id' ) as $meta_key ) {
+			foreach ( array( 'chip_recurring_token', 'chip_sub_next_payment', 'chip_sub_due_anchor', 'chip_sub_status', 'chip_sub_retry_count', 'chip_sub_remaining', 'chip_sub_amount', 'chip_subscription_id', 'chip_payment_id', 'chip_sub_network_attempts', 'chip_pending_payment_id' ) as $meta_key ) {
 				$entry[ $meta_key ] = gform_get_meta( $entry_id, $meta_key );
 			}
 
@@ -2484,7 +2707,8 @@ class GF_Chip extends GFPaymentAddOn {
 				(string) rgar( $form, 'title' ),
 				(string) rgar( $entry, $email_location ),
 				(string) rgar( $entry, $name_location ),
-				$this->get_timezone()
+				$this->get_timezone(),
+				self::get_callback_token( $entry_id, (int) $form_id )
 			)
 		);
 
@@ -2495,6 +2719,19 @@ class GF_Chip extends GFPaymentAddOn {
 		}
 
 		$renewal_purchase_id = (string) $purchase['id'];
+
+		// Count this token-charge attempt against the card-network rolling
+		// cap before calling CHIP. The cap is enforced in blocking_reason(),
+		// so a subscription that has hit it stops being scheduled instead of
+		// burning retries indefinitely.
+		$attempts = GF_Chip_Renewals::record_attempt(
+			(string) gform_get_meta( $entry_id, 'chip_sub_network_attempts' ),
+			time()
+		);
+		gform_update_meta( $entry_id, 'chip_sub_network_attempts', wp_json_encode( $attempts ), $form_id );
+		gform_delete_meta( $entry_id, 'chip_pending_payment_id' );
+		gform_delete_meta( $entry_id, 'chip_pending_final_cycle' );
+		gform_delete_meta( $entry_id, 'chip_pending_early' );
 
 		$result = $chip->charge_recurring( $renewal_purchase_id, $token );
 
@@ -2507,7 +2744,8 @@ class GF_Chip extends GFPaymentAddOn {
 		if ( 'paid' !== $status ) {
 			// The charge is in flight (pending_charge and similar). The
 			// callback settles it, so leave the retry counters alone rather
-			// than treating an unsettled charge as a failure.
+			// than treating an unsettled charge as a failure. Store the
+			// pending purchase id so its callback can be matched.
 			$this->add_note(
 				$entry_id,
 				sprintf(
@@ -2517,6 +2755,9 @@ class GF_Chip extends GFPaymentAddOn {
 				)
 			);
 
+			gform_update_meta( $entry_id, 'chip_pending_payment_id', $renewal_purchase_id, $form_id );
+			gform_update_meta( $entry_id, 'chip_pending_final_cycle', null === $plan['claim'] ? '1' : '0', $form_id );
+			gform_update_meta( $entry_id, 'chip_pending_early', $any_time ? '1' : '0', $form_id );
 			gform_update_meta( $entry_id, 'chip_sub_status', 'pending', $form_id );
 
 			return array(
@@ -2529,6 +2770,7 @@ class GF_Chip extends GFPaymentAddOn {
 		// was, so the entry's transaction id and the refund surface both
 		// point at the purchase that actually holds the money.
 		$this->record_renewal_payment( $entry, $renewal_purchase_id, $amount_cents );
+		gform_delete_meta( $entry_id, 'chip_pending_payment_id' );
 
 		// Refresh the recurring token if CHIP rotated it. Today it does not
 		// (the same token comes back), but a rotation that went unstored
@@ -2845,7 +3087,7 @@ class GF_Chip extends GFPaymentAddOn {
 			// the renewal engine charges; chip_subscription_id identifies the
 			// purchase the token was issued against. Without both flattened in
 			// the cron path sees neither and cannot charge correctly.
-			foreach ( array( 'chip_recurring_token', 'chip_sub_next_payment', 'chip_sub_status', 'chip_sub_retry_count', 'chip_sub_amount', 'chip_subscription_id', 'chip_payment_id' ) as $key ) {
+			foreach ( array( 'chip_recurring_token', 'chip_sub_next_payment', 'chip_sub_status', 'chip_sub_retry_count', 'chip_sub_amount', 'chip_subscription_id', 'chip_payment_id', 'chip_sub_network_attempts' ) as $key ) {
 				$entry[ $key ] = gform_get_meta( (int) $entry_id, $key );
 			}
 
@@ -2901,6 +3143,17 @@ class GF_Chip extends GFPaymentAddOn {
 		$form     = GFAPI::get_form( rgar( $entry, 'form_id' ) );
 		$feed     = $this->get_payment_feed( $entry, $form );
 
+		// A pending_charge renewal has its own purchase id. It is not a fresh
+		// first payment: record the renewal against the current cycle and
+		// never run subscription activation against it.
+		$pending_id = (string) gform_get_meta( $entry_id, 'chip_pending_payment_id' );
+		$tx_id      = (string) rgar( $action, 'transaction_id' );
+		if ( '' !== $pending_id && '' !== $tx_id && hash_equals( $pending_id, $tx_id ) ) {
+			$this->complete_pending_renewal( $entry, $feed, $action );
+
+			return true;
+		}
+
 		// Core's complete_payment() rewrites transaction_type to '1'
 		// unconditionally, so a subscription purchase loses its type here and
 		// every later read of the entry sees a one-time payment. The feed is
@@ -2916,6 +3169,68 @@ class GF_Chip extends GFPaymentAddOn {
 		$this->maybe_activate_subscription( $entry, $feed, $action );
 
 		return true;
+	}
+
+	/**
+	 * Settles a renewal purchase whose charge returned pending_charge.
+	 *
+	 * The renewal engine already advanced the schedule before the charge, so
+	 * this records the collected cycle, clears the pending markers and sets
+	 * the post-cycle status. No parent::complete_payment() call: that path
+	 * would rewrite transaction_type and could activate a subscription.
+	 *
+	 * @param array $entry  Entry.
+	 * @param array $feed   Payment feed.
+	 * @param array $action Callback action.
+	 * @return void
+	 */
+	private function complete_pending_renewal( $entry, $feed, $action ) {
+		$entry_id     = (int) rgar( $entry, 'id' );
+		$form_id      = (int) rgar( $entry, 'form_id' );
+		$purchase_id  = (string) rgar( $action, 'transaction_id' );
+		$amount_cents = (int) round( (float) rgar( $action, 'amount' ) * 100 );
+		$final_cycle  = '1' === (string) gform_get_meta( $entry_id, 'chip_pending_final_cycle' );
+		$early_charge = '1' === (string) gform_get_meta( $entry_id, 'chip_pending_early' );
+
+		$this->record_renewal_payment( $entry, $purchase_id, $amount_cents );
+
+		gform_delete_meta( $entry_id, 'chip_pending_payment_id' );
+		gform_delete_meta( $entry_id, 'chip_pending_final_cycle' );
+		gform_delete_meta( $entry_id, 'chip_pending_early' );
+		gform_update_meta( $entry_id, 'chip_sub_retry_count', 0, $form_id );
+		gform_update_meta( $entry_id, 'chip_sub_last_payment', gmdate( 'Y-m-d H:i:s' ), $form_id );
+
+		if ( $final_cycle && ! $early_charge ) {
+			gform_update_meta( $entry_id, 'chip_sub_status', 'expired', $form_id );
+			gform_delete_meta( $entry_id, 'chip_sub_next_payment' );
+			gform_delete_meta( $entry_id, 'chip_sub_due_anchor' );
+			$this->add_note(
+				$entry_id,
+				esc_html__( 'Final subscription payment collected. Subscription complete.', 'chip-for-gravity-forms' ),
+				'success'
+			);
+		} else {
+			gform_update_meta( $entry_id, 'chip_sub_status', 'active', $form_id );
+			$this->add_note(
+				$entry_id,
+				sprintf(
+					/* translators: %s: formatted amount. */
+					esc_html__( 'Pending renewal charge settled: %s.', 'chip-for-gravity-forms' ),
+					GFCommon::to_money( $amount_cents / 100, rgar( $entry, 'currency' ) )
+				),
+				'success'
+			);
+		}
+
+		$this->post_payment_action(
+			$entry,
+			array(
+				'type'           => GF_Chip_Renewal_Notifications::EVENT_RENEWED,
+				'amount'         => $amount_cents,
+				'transaction_id' => $purchase_id,
+				'payment_status' => 'Paid',
+			)
+		);
 	}
 
 	/**
@@ -2937,6 +3252,18 @@ class GF_Chip extends GFPaymentAddOn {
 		}
 
 		$entry_id = (int) rgar( $entry, 'id' );
+
+		// A cancelled or expired subscription is terminal. Cancellation and
+		// ladder expiry both delete chip_sub_next_payment, so absence of a
+		// schedule must not be mistaken for "never activated" and used to
+		// revive the subscription from a replayed paid callback.
+		$state = (string) rgar( $entry, 'chip_sub_status' );
+		if ( '' === $state ) {
+			$state = (string) gform_get_meta( $entry_id, 'chip_sub_status' );
+		}
+		if ( in_array( $state, array( 'cancelled', 'expired' ), true ) ) {
+			return;
+		}
 
 		if ( '' !== (string) gform_get_meta( $entry_id, 'chip_sub_next_payment' ) ) {
 			return;
@@ -3116,6 +3443,16 @@ class GF_Chip extends GFPaymentAddOn {
 	 */
 	private function maybe_store_subscription_token( $entry, $feed, $form ) {
 		if ( 'subscription' !== rgars( $feed, 'meta/transactionType' ) ) {
+			return;
+		}
+
+		// Do not re-store a card token for a cancelled or expired
+		// subscription when a replayed callback runs complete_payment().
+		$state = (string) rgar( $entry, 'chip_sub_status' );
+		if ( '' === $state ) {
+			$state = (string) gform_get_meta( rgar( $entry, 'id' ), 'chip_sub_status' );
+		}
+		if ( in_array( $state, array( 'cancelled', 'expired' ), true ) ) {
 			return;
 		}
 
@@ -3300,40 +3637,54 @@ class GF_Chip extends GFPaymentAddOn {
 		}
 
 		// Serialise refunds per purchase so a double click or two operators
-		// cannot both send a full refund for the same transaction.
+		// cannot both send a full refund for the same transaction. The lock is
+		// held across the API call AND the entry update; if it cannot be
+		// acquired, refuse rather than racing the request that owns it.
 		$lock_name = 'chip_gf_refund_' . $payment_id;
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- MySQL advisory lock, same pattern the callback path uses.
-		$GLOBALS['wpdb']->get_results( $GLOBALS['wpdb']->prepare( 'SELECT GET_LOCK(%s, 5)', $lock_name ) );
+		$acquired = $GLOBALS['wpdb']->get_var( $GLOBALS['wpdb']->prepare( 'SELECT GET_LOCK(%s, 5)', $lock_name ) );
 
-		// Re-read under the lock: the first request may have refunded it between
-		// the check above and this point.
-		$entry      = GFAPI::get_entry( $entry_id );
-		$re_read_ok = self::should_render_refund_ui( $entry );
-
-		$chip    = GF_CHIP_API::get_instance( $secret_key, $brand_id );
-		$payment = $re_read_ok ? $chip->refund_payment( $payment_id, array() ) : null;
-
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- releasing the advisory lock above.
-		$GLOBALS['wpdb']->get_results( $GLOBALS['wpdb']->prepare( 'SELECT RELEASE_LOCK(%s)', $lock_name ) );
-
-		if ( ! $re_read_ok ) {
-			esc_html_e( 'This payment cannot be refunded.', 'chip-for-gravity-forms' );
+		if ( '1' !== (string) $acquired ) {
+			$this->log_debug( __METHOD__ . '(): Refund lock busy for payment ' . $payment_id );
+			esc_html_e( 'A refund for this payment is already in progress.', 'chip-for-gravity-forms' );
 			die();
 		}
 
-		if ( ! is_array( $payment ) || ! array_key_exists( 'id', $payment ) ) {
-			$this->log_debug( __METHOD__ . '(): Refund API error. Response: ' . wp_json_encode( $payment ) );
-			echo esc_html( __( 'There was an error while refunding the payment.', 'chip-for-gravity-forms' ) );
-			die();
+		$refund_error = '';
+
+		try {
+			// Re-read under the lock: the first request may have refunded it
+			// between the check above and this point.
+			$entry      = GFAPI::get_entry( $entry_id );
+			$re_read_ok = self::should_render_refund_ui( $entry );
+
+			if ( ! $re_read_ok ) {
+				$refund_error = __( 'This payment cannot be refunded.', 'chip-for-gravity-forms' );
+			} else {
+				$chip    = GF_CHIP_API::get_instance( $secret_key, $brand_id );
+				$payment = $chip->refund_payment( $payment_id, array() );
+
+				if ( ! is_array( $payment ) || ! array_key_exists( 'id', $payment ) ) {
+					$this->log_debug( __METHOD__ . '(): Refund API error. Response: ' . wp_json_encode( $payment ) );
+					$refund_error = __( 'There was an error while refunding the payment.', 'chip-for-gravity-forms' );
+				} else {
+					$action = array(
+						'transaction_id' => $payment['id'],
+						'amount'         => $entry['payment_amount'],
+					);
+
+					if ( ! $this->refund_payment( $entry, $action ) ) {
+						$refund_error = __( 'There was an error while refunding the payment.', 'chip-for-gravity-forms' );
+					}
+				}
+			}
+		} finally {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- releasing the advisory lock above.
+			$GLOBALS['wpdb']->get_results( $GLOBALS['wpdb']->prepare( 'SELECT RELEASE_LOCK(%s)', $lock_name ) );
 		}
 
-		$action = array(
-			'transaction_id' => $payment['id'],
-			'amount'         => $entry['payment_amount'],
-		);
-
-		if ( ! $this->refund_payment( $entry, $action ) ) {
-			esc_html_e( 'There was an error while refunding the payment.', 'chip-for-gravity-forms' );
+		if ( '' !== $refund_error ) {
+			echo esc_html( $refund_error );
 		}
 
 		die();
@@ -3346,6 +3697,8 @@ class GF_Chip extends GFPaymentAddOn {
 		$option_names = array(
 			'gf_chip_global_key_validation',
 			'gf_chip_global_error_code',
+			'gf_chip_company_map',
+			'gf_chip_company_refs',
 		);
 
 		foreach ( $option_names as $option_name ) {

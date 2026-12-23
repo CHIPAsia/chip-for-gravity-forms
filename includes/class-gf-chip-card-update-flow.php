@@ -33,6 +33,13 @@ class GF_Chip_Card_Update_Flow {
 	const META_UPDATE_PURCHASE = 'chip_card_update_purchase';
 
 	/**
+	 * Entry meta key caching the CHIP checkout URL of that purchase.
+	 *
+	 * @var string
+	 */
+	const META_UPDATE_CHECKOUT = 'chip_card_update_checkout_url';
+
+	/**
 	 * Product name shown at CHIP when settling an outstanding cycle.
 	 *
 	 * @var string
@@ -199,6 +206,71 @@ class GF_Chip_Card_Update_Flow {
 			'status'      => null === $token ? 'on-hold' : 'active',
 			'retry_count' => 0,
 			'settled'     => (bool) $was_settling && null !== $token,
+		);
+	}
+
+	/**
+	 * Plans the renewal schedule after a card-update settlement collects an
+	 * overdue cycle.
+	 *
+	 * A card-update settlement is a payment for the cycle whose renewal
+	 * already failed. The failed renewal left chip_sub_due_anchor at the
+	 * next due date and restored the installment counter, so settling must
+	 * consume that cycle and move next_payment forward — otherwise the next
+	 * cron run charges the same cycle again.
+	 *
+	 * @param array $entry Entry with chip_sub_* meta flattened in.
+	 * @param array $feed  Payment feed.
+	 * @return array{status:string,next_payment:?string,due_anchor:?string,remaining:int}
+	 */
+	public static function plan_schedule_after_settlement( $entry, $feed ) {
+		$remaining = GF_Chip_Renewals::resolve_remaining(
+			rgar( $entry, 'chip_sub_remaining' ),
+			(int) rgars( $feed, 'meta/recurringTimes' )
+		);
+
+		$due_anchor   = (string) rgar( $entry, 'chip_sub_due_anchor' );
+		$current_next = (string) rgar( $entry, 'chip_sub_next_payment' );
+
+		if ( $remaining > 0 ) {
+			if ( $remaining <= 1 ) {
+				return array(
+					'status'       => 'expired',
+					'next_payment' => null,
+					'due_anchor'   => null,
+					'remaining'    => 0,
+				);
+			}
+
+			--$remaining;
+		}
+
+		$next = $due_anchor;
+
+		if ( '' === $next && '' !== $current_next ) {
+			$timestamp = strtotime( $current_next . ' UTC' );
+
+			if ( false !== $timestamp ) {
+				$length = max( 1, (int) rgars( $feed, 'meta/billingCycle_length' ) );
+				$unit   = (string) rgars( $feed, 'meta/billingCycle_unit' );
+				$cycle  = GF_Chip_Schedule::apply_cycle(
+					new DateTimeImmutable( $current_next, new DateTimeZone( 'UTC' ) ),
+					$length,
+					$unit,
+					0
+				);
+
+				if ( ! empty( $cycle['next'] ) ) {
+					$next = $cycle['next']->format( 'Y-m-d H:i:s' );
+				}
+			}
+		}
+
+		return array(
+			'status'       => 'active',
+			'next_payment' => '' !== $next ? $next : null,
+			'due_anchor'   => '' !== $next ? $next : null,
+			'remaining'    => $remaining,
 		);
 	}
 
