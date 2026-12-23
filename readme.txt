@@ -2,8 +2,8 @@
 Contributors: chipasia, wanzulnet
 Tags: chip, gravity forms, payment, fpx, payment gateway
 Requires at least: 6.3
-Tested up to: 7.1
-Stable tag: 1.6.0
+Tested up to: 7.2
+Stable tag: 1.6.1
 Requires PHP: 7.4
 License: GPLv3
 License URI: http://www.gnu.org/licenses/gpl-3.0.html
@@ -58,18 +58,8 @@ Integrate your Gravity Forms with CHIP as documented in our [API Documentation](
 
 == Changelog ==
 
-= 1.6.0 2026-12-23 =
-* Security - Hardened the payment callback: new purchases require a per-entry callback token, confirmation links use a delimited hash with a nonce and expiry, confirmation pages are non-cacheable, and callback redirect output is safely encoded.
-* Security - Webhooks are bound to the company that owns the entry's current feed credentials; rotating, clearing or switching credentials and deleting a feed now revoke the old company's stored signing key. Webhook bodies are limited to 1 MiB before decoding.
-* Security - Refund actions now check the plugin capability and refundable entry state, and hold a per-purchase advisory lock through the gateway refund call and entry update. Card-update settlement re-checks eligibility before writing state.
-* Security - Deployments only publish reviewed `main` commits, workflow tokens use least privilege, and CI actions/Composer/Python tooling are pinned to exact revisions.
-* Fixed - Renewal charging now takes the per-entry lock before reading or advancing the schedule, re-reads meta under the lock, and skips safely when the lock is busy; failed final installments restore the last installment instead of becoming unlimited.
-* Fixed - The renewal cron selects only active/on-hold subscriptions before applying its limit, retries on-hold subscriptions when their retry date arrives, keeps the original due anchor across retries, and uses the 1-day first rung of the dunning ladder.
-* Fixed - A `pending_charge` renewal now stores its purchase id and is settled by its callback; the rolling card-network attempt cap (15 attempts in 30 days) is enforced, and card-network attempts are recorded.
-* Fixed - Card-update starts are serialised per entry and reuse a live checkout, preventing duplicate payable purchases; settling an overdue cycle now advances the renewal schedule (or expires on the final installment) and records the collected transaction against the entry.
-* Fixed - Cancelled and expired subscriptions cannot be reactivated or have a card token re-stored by a replayed paid callback.
-* Changed - Existing merchants upgrading from 1.5.0 keep working: pre-token in-flight entries can still complete a paid callback within a 30-day grace window, but non-paid legacy callbacks are refused and no confirmation URL/hash is emitted for that path. Existing subscription entries fall back to their current feed settings when older meta is absent.
-* Changed - Added regression and end-to-end test coverage for the security residuals, renewal pending-charge settlement and upgrade callback path.
+= 1.6.1 2026-12-23 =
+* Changed - Bumped the WordPress "Tested up to" value to 7.2 so WordPress Plugin Check reports the plugin as compatible with the current WordPress release.
 
 [See changelog for all versions](https://github.com/CHIPAsia/chip-for-gravity-forms/releases).
 

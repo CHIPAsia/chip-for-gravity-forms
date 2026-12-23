@@ -1,5 +1,8 @@
 == Changelog ==
 
+= 1.6.1 2026-12-23 =
+* Changed - Bumped the WordPress "Tested up to" value to 7.2 so WordPress Plugin Check reports the plugin as compatible with the current WordPress release.
+
 = 1.6.0 2026-12-23 =
 * Security - Hardened the payment callback: new purchases require a per-entry callback token, confirmation links use a delimited hash with a nonce and expiry, confirmation pages are non-cacheable, and callback redirect output is safely encoded.
 * Security - Webhooks are bound to the company that owns the entry's current feed credentials; rotating, clearing or switching credentials and deleting a feed now revoke the old company's stored signing key. Webhook bodies are limited to 1 MiB before decoding.
