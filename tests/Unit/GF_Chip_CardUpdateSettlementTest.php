@@ -15,6 +15,7 @@ namespace GravityFormsCHIP\Tests\Unit;
 use GF_Chip_Card_Update_Page;
 use GF_Chip_Test_Feed;
 use GF_Chip_Test_Meta;
+use GF_Chip_Test_WPDB;
 use GF_CHIP_API;
 use GFAPI;
 use PHPUnit\Framework\TestCase;
@@ -33,6 +34,7 @@ class GF_Chip_CardUpdateSettlementTest extends TestCase {
 		WP_Mock::setUp();
 		GF_Chip_Test_Meta::reset();
 		GF_Chip_Test_Feed::reset();
+		GF_Chip_Test_WPDB::reset();
 		GFAPI::reset();
 
 		$ref  = new \ReflectionClass( GF_CHIP_API::class );
@@ -85,6 +87,7 @@ class GF_Chip_CardUpdateSettlementTest extends TestCase {
 		WP_Mock::tearDown();
 		GF_Chip_Test_Meta::reset();
 		GF_Chip_Test_Feed::reset();
+		GF_Chip_Test_WPDB::reset();
 		GFAPI::reset();
 		parent::tearDown();
 	}

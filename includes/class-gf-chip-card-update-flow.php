@@ -48,6 +48,22 @@ class GF_Chip_Card_Update_Flow {
 	const META_UPDATE_SETTLED = 'chip_card_update_settled';
 
 	/**
+	 * Entry meta key retaining card-update purchases retired by the browser
+	 * return, so a callback request that started before the return ignores
+	 * them instead of falling through to the initial-payment path.
+	 *
+	 * @var string
+	 */
+	const META_UPDATE_BROWSER_SETTLED = 'chip_card_update_browser_settled';
+
+	/**
+	 * Maximum number of browser-settled purchase ids retained per entry.
+	 *
+	 * @var int
+	 */
+	const MAX_BROWSER_SETTLED_IDS = 20;
+
+	/**
 	 * Product name shown at CHIP when settling an outstanding cycle.
 	 *
 	 * @var string
@@ -336,6 +352,119 @@ class GF_Chip_Card_Update_Flow {
 		}
 
 		return '1' !== (string) $already_settled;
+	}
+
+	/**
+	 * Returns the purchase ids previously retired by the browser return.
+	 *
+	 * @param int $entry_id Entry id.
+	 * @return array
+	 */
+	public static function browser_settled_ids( $entry_id ) {
+		$raw = (string) gform_get_meta( (int) $entry_id, self::META_UPDATE_BROWSER_SETTLED );
+
+		if ( '' === trim( $raw ) ) {
+			return array();
+		}
+
+		$decoded = json_decode( $raw, true );
+
+		if ( ! is_array( $decoded ) ) {
+			return array( $raw );
+		}
+
+		$ids = array();
+
+		foreach ( $decoded as $id ) {
+			$id = trim( (string) $id );
+
+			if ( '' !== $id ) {
+				$ids[] = $id;
+			}
+		}
+
+		return $ids;
+	}
+
+	/**
+	 * Whether a card-update purchase was already retired by the browser
+	 * return.
+	 *
+	 * @param int    $entry_id    Entry id.
+	 * @param string $purchase_id Purchase id.
+	 * @return bool
+	 */
+	public static function is_browser_settled( $entry_id, $purchase_id ) {
+		$purchase_id = (string) $purchase_id;
+
+		if ( '' === $purchase_id ) {
+			return false;
+		}
+
+		foreach ( self::browser_settled_ids( $entry_id ) as $id ) {
+			if ( hash_equals( $id, $purchase_id ) ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Most recent card-update purchase retired by the browser return.
+	 *
+	 * @param int $entry_id Entry id.
+	 * @return string
+	 */
+	public static function latest_browser_settled( $entry_id ) {
+		$ids = self::browser_settled_ids( $entry_id );
+
+		if ( empty( $ids ) ) {
+			return '';
+		}
+
+		return (string) $ids[ count( $ids ) - 1 ];
+	}
+
+	/**
+	 * Records a card-update purchase retired by the browser return.
+	 *
+	 * The list is kept (rather than only the latest id) so a callback that
+	 * was already in flight for an earlier purchase is still recognised as
+	 * handled after the customer starts another card update.
+	 *
+	 * @param int      $entry_id    Entry id.
+	 * @param string   $purchase_id Purchase id.
+	 * @param int|null $form_id     Form id, for gform_update_meta.
+	 * @return void
+	 */
+	public static function record_browser_settled( $entry_id, $purchase_id, $form_id = null ) {
+		$purchase_id = trim( (string) $purchase_id );
+
+		if ( '' === $purchase_id ) {
+			return;
+		}
+
+		$ids = array();
+
+		foreach ( self::browser_settled_ids( $entry_id ) as $id ) {
+			if ( ! hash_equals( $id, $purchase_id ) ) {
+				$ids[] = $id;
+			}
+		}
+
+		$ids[] = $purchase_id;
+
+		if ( count( $ids ) > self::MAX_BROWSER_SETTLED_IDS ) {
+			$ids = array_slice( $ids, -self::MAX_BROWSER_SETTLED_IDS );
+		}
+
+		gform_update_meta(
+			(int) $entry_id,
+			self::META_UPDATE_BROWSER_SETTLED,
+			wp_json_encode( $ids ),
+			$form_id
+		);
 	}
 
 	/**

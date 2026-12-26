@@ -646,11 +646,43 @@ class GF_Chip_Card_Update_Page {
 	/**
 	 * Settles the return trip from CHIP.
 	 *
+	 * Serialised with the server callback on the same per-payment lock: both
+	 * paths read and write the same card-update markers, so they must not
+	 * overlap. The markers are re-read after the lock is acquired because a
+	 * callback may have settled the purchase while this request waited.
+	 *
 	 * @param int    $entry_id    Entry id.
 	 * @param string $purchase_id Purchase id from the redirect.
 	 * @return void
 	 */
 	private static function finish_purchase( $entry_id, $purchase_id ) {
+		$lock_name = 'chip_gf_payment_' . $purchase_id;
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- MySQL advisory lock shared with the callback path.
+		$acquired = $GLOBALS['wpdb']->get_var( $GLOBALS['wpdb']->prepare( 'SELECT GET_LOCK(%s, 15)', $lock_name ) );
+
+		if ( '1' !== (string) $acquired ) {
+			self::render_error( 'busy' );
+			return;
+		}
+
+		try {
+			self::finish_purchase_locked( $entry_id, $purchase_id );
+		} finally {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- releasing the advisory lock above.
+			$GLOBALS['wpdb']->get_results( $GLOBALS['wpdb']->prepare( 'SELECT RELEASE_LOCK(%s)', $lock_name ) );
+		}
+	}
+
+	/**
+	 * Applies the browser return while holding the per-payment lock.
+	 *
+	 * @param int    $entry_id    Entry id.
+	 * @param string $purchase_id Purchase id from the redirect.
+	 * @return void
+	 */
+	private static function finish_purchase_locked( $entry_id, $purchase_id ) {
+		// Re-read everything after acquiring the lock: a callback may have
+		// settled the purchase while this request was waiting for the lock.
 		$entry = self::load_subscription_entry( $entry_id );
 
 		if ( null === $entry ) {
@@ -697,6 +729,10 @@ class GF_Chip_Card_Update_Page {
 			$plan['status']  = '' !== $stored_status ? $stored_status : $plan['status'];
 			$plan['settled'] = GF_Chip_Card_Update_Flow::collected_payment( $purchase );
 
+			// Retain the purchase id before clearing the journey so a callback
+			// already in flight ignores it instead of falling through to the
+			// initial-payment path.
+			GF_Chip_Card_Update_Flow::record_browser_settled( $entry_id, $purchase_id, rgar( $entry, 'form_id' ) );
 			self::clear_update_journey( $entry_id );
 			GF_Chip_Card_Update::consume_link( $entry_id );
 			self::render_success( $plan );
@@ -720,6 +756,12 @@ class GF_Chip_Card_Update_Page {
 			return;
 		}
 
+		// Retain the purchase id before clearing the journey so a callback
+		// already in flight ignores it instead of falling through to the
+		// initial-payment path. The settled marker also keeps a callback
+		// that races the cleanup idempotent.
+		gform_update_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_SETTLED, $purchase_id, rgar( $entry, 'form_id' ) );
+		GF_Chip_Card_Update_Flow::record_browser_settled( $entry_id, $purchase_id, rgar( $entry, 'form_id' ) );
 		self::clear_update_journey( $entry_id );
 
 		// The link has done its job.

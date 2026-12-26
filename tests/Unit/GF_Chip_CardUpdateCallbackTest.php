@@ -135,7 +135,17 @@ class GF_Chip_CardUpdateCallbackTest extends TestCase {
 				}
 
 				return array(
-					'body' => wp_json_encode( array( 'id' => 'pay_original' ) ),
+					'body' => wp_json_encode(
+						array(
+							'id'                 => 'pay_original',
+							'status'             => 'paid',
+							'is_recurring_token' => true,
+							'purchase'           => array(
+								'total'    => 5000,
+								'currency' => 'MYR',
+							),
+						)
+					),
 				);
 			}
 		);
@@ -353,5 +363,123 @@ class GF_Chip_CardUpdateCallbackTest extends TestCase {
 		$this->assertSame( 'pur_pending', (string) gform_get_meta( $entry_id, 'chip_pending_payment_id' ), 'the pending marker must remain for its callback' );
 		$this->assertSame( 'pur_token', (string) gform_get_meta( $entry_id, 'chip_recurring_token' ) );
 		$this->assertSame( '2027-01-05 00:00:00', (string) gform_get_meta( $entry_id, 'chip_sub_next_payment' ), 'the schedule must not move on a token-only swap' );
+	}
+
+	/**
+	 * A callback whose request started before the browser return must ignore
+	 * the purchase the return already settled, instead of falling through to
+	 * the initial-payment path and rewriting the subscription entry.
+	 */
+	public function test_in_flight_callback_ignores_purchase_settled_by_browser_return(): void {
+		$entry_id = 925;
+		$this->stage_entry( $entry_id, 'pur_new' );
+
+		$token = GF_Chip::get_callback_token( $entry_id, 1 );
+		$_GET  = array(
+			'entry_id' => $entry_id,
+			'chip_cb'  => $token,
+		);
+
+		$addon  = GF_Chip::get_instance();
+		$action = $addon->callback();
+
+		$this->assertIsArray( $action );
+		$this->assertSame( 'pur_new', $action['transaction_id'] );
+
+		// The browser return settles and clears the card-update markers before
+		// the callback action reaches complete_payment().
+		$_GET = array();
+		$this->call_finish_purchase( $entry_id, 'pur_new' );
+
+		$this->assertSame( '2', (string) GFAPI::get_entry( $entry_id )['transaction_type'], 'browser settlement keeps the subscription type' );
+
+		$entry = GFAPI::get_entry( $entry_id );
+		$addon->complete_payment( $entry, $action );
+
+		$live = GFAPI::get_entry( $entry_id );
+
+		$this->assertSame( '2', (string) $live['transaction_type'], 'the late callback must not rewrite the subscription as a one-time payment' );
+		$this->assertSame( 'Active', (string) $live['payment_status'], 'the late callback must not complete the entry again' );
+		$this->assertSame( 'pur_new', (string) $live['transaction_id'], 'the browser-settled purchase must remain the latest transaction' );
+		$this->assertSame( 'pur_new', (string) gform_get_meta( $entry_id, 'chip_recurring_token' ), 'the late callback must not restore the original purchase token' );
+		$this->assertSame( '2027-02-01 00:00:00', (string) gform_get_meta( $entry_id, 'chip_sub_next_payment' ), 'the cycle must be advanced once' );
+		$this->assertSame( '2', (string) gform_get_meta( $entry_id, 'chip_sub_remaining' ), 'one installment must be consumed' );
+	}
+
+	/**
+	 * A callback arriving after the browser return settled and cleared the
+	 * card-update markers is still recognised and ignored.
+	 */
+	public function test_callback_after_browser_settlement_is_ignored(): void {
+		$entry_id = 926;
+		$this->stage_entry( $entry_id, 'pur_new' );
+
+		$this->call_finish_purchase( $entry_id, 'pur_new' );
+
+		$this->assertSame( 'pur_new', (string) gform_get_meta( $entry_id, 'chip_recurring_token' ) );
+		$this->assertSame( '2', (string) gform_get_meta( $entry_id, 'chip_sub_remaining' ) );
+		$this->assertSame( '', (string) gform_get_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_PURCHASE ) );
+
+		$token = GF_Chip::get_callback_token( $entry_id, 1 );
+		$_GET  = array(
+			'entry_id' => $entry_id,
+			'chip_cb'  => $token,
+		);
+
+		$addon  = GF_Chip::get_instance();
+		$action = $addon->callback();
+
+		$this->assertIsArray( $action );
+		$this->assertSame( 'pur_new', $action['transaction_id'], 'the late callback must resolve to the browser-settled card-update purchase' );
+
+		$entry = GFAPI::get_entry( $entry_id );
+		$addon->complete_payment( $entry, $action );
+
+		$live = GFAPI::get_entry( $entry_id );
+
+		$this->assertSame( '2', (string) $live['transaction_type'], 'the late callback must not turn the subscription into a one-time payment' );
+		$this->assertSame( 'Active', (string) $live['payment_status'] );
+		$this->assertSame( 'pur_new', (string) $live['transaction_id'] );
+		$this->assertSame( 'pur_new', (string) gform_get_meta( $entry_id, 'chip_recurring_token' ), 'the original purchase token must not be restored' );
+		$this->assertSame( '2027-02-01 00:00:00', (string) gform_get_meta( $entry_id, 'chip_sub_next_payment' ) );
+		$this->assertSame( '2', (string) gform_get_meta( $entry_id, 'chip_sub_remaining' ) );
+	}
+
+	/**
+	 * The browser return must take the same per-payment lock as the callback
+	 * and refuse to settle while it is held.
+	 */
+	public function test_browser_return_refuses_when_payment_lock_is_busy(): void {
+		$entry_id = 927;
+		$this->stage_entry( $entry_id, 'pur_new' );
+		GF_Chip_Test_WPDB::$lock_available = false;
+
+		$this->call_finish_purchase( $entry_id, 'pur_new' );
+
+		$this->assertSame( 'tok_old', (string) gform_get_meta( $entry_id, 'chip_recurring_token' ), 'no settlement may run without the payment lock' );
+		$this->assertSame( '3', (string) gform_get_meta( $entry_id, 'chip_sub_remaining' ), 'no installment may be consumed without the lock' );
+		$this->assertSame( '2027-01-05 00:00:00', (string) gform_get_meta( $entry_id, 'chip_sub_next_payment' ) );
+		$this->assertSame( 'pur_new', (string) gform_get_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_PURCHASE ), 'the markers must stay until the lock is available' );
+		$this->assertSame( '', (string) gform_get_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_BROWSER_SETTLED ) );
+	}
+
+	/**
+	 * The callback must also refuse to build an action when its per-payment
+	 * lock is unavailable, so it cannot overlap the browser return.
+	 */
+	public function test_callback_refuses_when_payment_lock_is_busy(): void {
+		$entry_id = 928;
+		$this->stage_entry( $entry_id, 'pur_new' );
+		GF_Chip_Test_WPDB::$lock_available = false;
+
+		$token = GF_Chip::get_callback_token( $entry_id, 1 );
+		$_GET  = array(
+			'entry_id' => $entry_id,
+			'chip_cb'  => $token,
+		);
+
+		$addon = GF_Chip::get_instance();
+
+		$this->assertNull( $addon->callback(), 'no callback action may be emitted while the payment lock is busy' );
 	}
 }
