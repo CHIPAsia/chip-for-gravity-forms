@@ -697,43 +697,17 @@ class GF_Chip_Card_Update_Page {
 			gform_update_meta( $entry_id, 'chip_recurring_token', $plan['token'], $form_id );
 		}
 
-		gform_update_meta( $entry_id, 'chip_sub_status', $plan['status'], $form_id );
-		gform_update_meta( $entry_id, 'chip_sub_retry_count', $plan['retry_count'], $form_id );
+		$app                 = GF_Chip::get_instance();
+		$settled_immediately = $plan['settled'] && GF_Chip_Card_Update_Flow::collected_payment( $purchase );
 
-		$app = GF_Chip::get_instance();
-
-		if ( $plan['settled'] && GF_Chip_Card_Update_Flow::collected_payment( $purchase ) ) {
-			gform_update_meta( $entry_id, 'chip_sub_last_payment', gmdate( 'Y-m-d H:i:s' ), $form_id );
-
-			// Record the money the same way the renewal path does. Without this
-			// the entry's transaction_id still named the previous purchase, so
-			// the Refund button refunded a different transaction from the one
-			// that holds the money.
-			$amount = isset( $purchase['purchase']['total'] ) ? ( (int) $purchase['purchase']['total'] ) / 100 : 0;
-			$live   = GFAPI::get_entry( $entry_id );
-
-			if ( is_array( $live ) ) {
-				$live['transaction_id'] = (string) $purchase['id'];
-				$live['payment_amount'] = $amount;
-				$live['payment_date']   = gmdate( 'Y-m-d H:i:s' );
-				GFAPI::update_entry( $live );
-			}
-
-			$app->insert_transaction(
-				$entry_id,
-				'payment',
-				(string) $purchase['id'],
-				$amount,
-				true,
-				(string) $purchase['id']
-			);
-
+		if ( $plan['settled'] ) {
 			// Consume the cycle this settlement paid for and move the renewal
 			// schedule forward, otherwise cron charges the same cycle again.
+			// A pending_charge has already been initiated at CHIP, so the
+			// schedule must advance now too; the payment itself is recorded
+			// when its callback settles the pending marker.
 			$schedule = GF_Chip_Card_Update_Flow::plan_schedule_after_settlement( $entry, $feed );
 
-			$plan['status'] = $schedule['status'];
-			gform_update_meta( $entry_id, 'chip_sub_status', $schedule['status'], $form_id );
 			gform_update_meta( $entry_id, 'chip_sub_remaining', $schedule['remaining'], $form_id );
 
 			if ( 'expired' === $schedule['status'] ) {
@@ -743,6 +717,52 @@ class GF_Chip_Card_Update_Page {
 				gform_update_meta( $entry_id, 'chip_sub_next_payment', $schedule['next_payment'], $form_id );
 				gform_update_meta( $entry_id, 'chip_sub_due_anchor', $schedule['due_anchor'], $form_id );
 			}
+
+			if ( $settled_immediately ) {
+				gform_update_meta( $entry_id, 'chip_sub_last_payment', gmdate( 'Y-m-d H:i:s' ), $form_id );
+				gform_update_meta( $entry_id, 'chip_sub_retry_count', $plan['retry_count'], $form_id );
+
+				// Record the money the same way the renewal path does. Without this
+				// the entry's transaction_id still named the previous purchase, so
+				// the Refund button refunded a different transaction from the one
+				// that holds the money.
+				$amount = isset( $purchase['purchase']['total'] ) ? ( (int) $purchase['purchase']['total'] ) / 100 : 0;
+				$live   = GFAPI::get_entry( $entry_id );
+
+				if ( is_array( $live ) ) {
+					$live['transaction_id'] = (string) $purchase['id'];
+					$live['payment_amount'] = $amount;
+					$live['payment_date']   = gmdate( 'Y-m-d H:i:s' );
+					GFAPI::update_entry( $live );
+				}
+
+				$app->insert_transaction(
+					$entry_id,
+					'payment',
+					(string) $purchase['id'],
+					$amount,
+					true,
+					(string) $purchase['id']
+				);
+
+				$plan['status'] = $schedule['status'];
+				gform_update_meta( $entry_id, 'chip_sub_status', $schedule['status'], $form_id );
+			} else {
+				// pending_charge: the gateway has initiated the collection but
+				// has not settled it yet. Keep the subscription out of the
+				// cron's chargeable set and hand the recorded purchase to the
+				// callback path so it can settle this cycle exactly once.
+				gform_update_meta( $entry_id, 'chip_sub_status', 'pending', $form_id );
+				gform_update_meta( $entry_id, 'chip_pending_payment_id', (string) $purchase['id'], $form_id );
+				gform_update_meta( $entry_id, 'chip_pending_final_cycle', 'expired' === $schedule['status'] ? '1' : '0', $form_id );
+				gform_update_meta( $entry_id, 'chip_pending_early', '0', $form_id );
+
+				$plan['status']  = 'pending';
+				$plan['settled'] = false;
+			}
+		} else {
+			gform_update_meta( $entry_id, 'chip_sub_status', $plan['status'], $form_id );
+			gform_update_meta( $entry_id, 'chip_sub_retry_count', $plan['retry_count'], $form_id );
 		}
 
 		gform_delete_meta( $entry_id, 'chip_card_update_settling' );

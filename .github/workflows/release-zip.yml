@@ -4,6 +4,9 @@ on:
   release:
     types: [created]
 
+permissions:
+  contents: write
+
 jobs:
   build-and-release:
     name: Build and Upload Release Zip
@@ -12,6 +15,18 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Guard the release ref
+        env:
+          TAG_NAME: ${{ github.event.release.tag_name }}
+        run: |
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::Release ${TAG_NAME} does not point at a commit on main; refusing to build the release zip."
+            exit 1
+          fi
 
       - name: Prepare plugin folder
         run: |
@@ -27,7 +42,8 @@ jobs:
           echo "✅ Created chip-for-gravity-forms.zip (root folder: chip-for-gravity-forms/)"
 
       - name: Upload release asset
-        run: |
-          gh release upload "${{ github.event.release.tag_name }}" chip-for-gravity-forms.zip --clobber
         env:
+          TAG_NAME: ${{ github.event.release.tag_name }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "$TAG_NAME" chip-for-gravity-forms.zip --clobber

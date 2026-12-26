@@ -3250,11 +3250,35 @@ class GF_Chip extends GFPaymentAddOn {
 		$final_cycle  = '1' === (string) gform_get_meta( $entry_id, 'chip_pending_final_cycle' );
 		$early_charge = '1' === (string) gform_get_meta( $entry_id, 'chip_pending_early' );
 
+		// Cancellation and expiry are terminal. A pending charge that settles
+		// afterwards is still recorded for reconciliation, but it must not
+		// overwrite the operator's terminal state with active/expired.
+		$state = (string) gform_get_meta( $entry_id, 'chip_sub_status' );
+		if ( '' === $state ) {
+			$state = (string) rgar( $entry, 'chip_sub_status' );
+		}
+		$terminal = in_array( $state, array( 'cancelled', 'expired' ), true );
+
 		$this->record_renewal_payment( $entry, $purchase_id, $amount_cents );
 
 		gform_delete_meta( $entry_id, 'chip_pending_payment_id' );
 		gform_delete_meta( $entry_id, 'chip_pending_final_cycle' );
 		gform_delete_meta( $entry_id, 'chip_pending_early' );
+
+		if ( $terminal ) {
+			$this->add_note(
+				$entry_id,
+				sprintf(
+					/* translators: %s: terminal subscription state. */
+					esc_html__( 'Pending renewal charge settled after the subscription was %s. The subscription state was left unchanged and the payment recorded for reconciliation.', 'chip-for-gravity-forms' ),
+					esc_html( $state )
+				),
+				'error'
+			);
+
+			return;
+		}
+
 		gform_update_meta( $entry_id, 'chip_sub_retry_count', 0, $form_id );
 		gform_update_meta( $entry_id, 'chip_sub_last_payment', gmdate( 'Y-m-d H:i:s' ), $form_id );
 
