@@ -40,6 +40,14 @@ class GF_Chip_Card_Update_Flow {
 	const META_UPDATE_CHECKOUT = 'chip_card_update_checkout_url';
 
 	/**
+	 * Entry meta key recording a card-update purchase already settled by its
+	 * server callback, so the browser return does not settle it twice.
+	 *
+	 * @var string
+	 */
+	const META_UPDATE_SETTLED = 'chip_card_update_settled';
+
+	/**
 	 * Product name shown at CHIP when settling an outstanding cycle.
 	 *
 	 * @var string
@@ -135,6 +143,8 @@ class GF_Chip_Card_Update_Flow {
 	 *     @type string $brand_id     Brand the purchase belongs to.
 	 *     @type string $email        Customer email, read from the entry.
 	 *     @type string $full_name    Customer name, read from the entry.
+	 *     @type string $callback_url Authenticated server callback for settling
+	 *                                purchases; only used when amount > 0.
 	 * }
 	 * @return array
 	 */
@@ -147,8 +157,9 @@ class GF_Chip_Card_Update_Flow {
 		$brand_id     = (string) rgar( $args, 'brand_id' );
 		$email        = (string) rgar( $args, 'email' );
 		$full_name    = (string) rgar( $args, 'full_name' );
+		$callback_url = (string) rgar( $args, 'callback_url' );
 
-		return array(
+		$params = array(
 			// CHIP rejects the purchase outright without this — the field is
 			// required on the create call, not inferred from the credentials
 			// the client was constructed with.
@@ -180,6 +191,37 @@ class GF_Chip_Card_Update_Flow {
 				),
 			),
 		);
+
+		// A settling update can return pending_charge on the hosted page: the
+		// token is issued but the money is only collected later. Without a
+		// server callback that pending cycle is never settled, so mirror the
+		// authenticated callback the renewal path uses. Token-only swaps never
+		// move money and do not need one.
+		if ( $amount_cents > 0 && '' !== $callback_url ) {
+			$params['success_callback'] = $callback_url;
+		}
+
+		return $params;
+	}
+
+	/**
+	 * Status to store after a card update that did not itself settle a charge.
+	 *
+	 * A pending payment already in flight is authoritative: a token-only card
+	 * swap must not flip the subscription to active while that charge is still
+	 * waiting for its callback, or cron can schedule (and charge) the next
+	 * cycle before the pending payment settles.
+	 *
+	 * @param string $planned_status     Status the update would otherwise store.
+	 * @param mixed  $pending_payment_id Pending purchase id, or ''.
+	 * @return string
+	 */
+	public static function preserve_pending_status( $planned_status, $pending_payment_id ) {
+		if ( '' !== trim( (string) $pending_payment_id ) ) {
+			return 'pending';
+		}
+
+		return (string) $planned_status;
 	}
 
 	/**
