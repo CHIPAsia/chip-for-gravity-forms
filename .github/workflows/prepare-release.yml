@@ -24,8 +24,10 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Validate version format
+        env:
+          VERSION_INPUT: ${{ github.event.inputs.version }}
         run: |
-          VERSION="${{ github.event.inputs.version }}"
+          VERSION="$VERSION_INPUT"
           if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "❌ Error: Version must be in X.Y.Z format (e.g., 1.3.0)"
             exit 1
@@ -33,8 +35,10 @@ jobs:
           echo "✅ Version format valid: $VERSION"
 
       - name: Check version does not already exist
+        env:
+          VERSION_INPUT: ${{ github.event.inputs.version }}
         run: |
-          VERSION="${{ github.event.inputs.version }}"
+          VERSION="$VERSION_INPUT"
           TAG="v${VERSION}"
           if git rev-parse "$TAG" >/dev/null 2>&1; then
             echo "❌ Error: Tag $TAG already exists."
@@ -66,8 +70,10 @@ jobs:
 
       - name: Get diff since previous tag
         id: diff
+        env:
+          PREVIOUS_TAG_OUTPUT: ${{ steps.prev_tag.outputs.tag }}
         run: |
-          PREVIOUS_TAG="${{ steps.prev_tag.outputs.tag }}"
+          PREVIOUS_TAG="$PREVIOUS_TAG_OUTPUT"
           if [ -n "$PREVIOUS_TAG" ]; then
             git diff "$PREVIOUS_TAG..HEAD" --stat > diff.txt
             echo "" >> diff.txt
@@ -85,8 +91,9 @@ jobs:
           AI_API_KEY: ${{ secrets.AI_API_KEY }}
           AI_API_URL: ${{ vars.AI_API_URL }}
           AI_MODEL: ${{ vars.AI_MODEL || 'gemini-3-flash-preview:cloud' }}
+          VERSION_INPUT: ${{ github.event.inputs.version }}
         run: |
-          VERSION="${{ github.event.inputs.version }}"
+          VERSION="$VERSION_INPUT"
           TODAY=$(date +%Y-%m-%d)
           python scripts/generate_release_notes.py diff.txt "$VERSION" > changelog_entry.md
 
@@ -105,8 +112,10 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
       - name: Bump version and update changelog
+        env:
+          VERSION_INPUT: ${{ github.event.inputs.version }}
         run: |
-          VERSION="${{ github.event.inputs.version }}"
+          VERSION="$VERSION_INPUT"
           bash ./scripts/bump-version.sh --yes --changelog-file changelog_entry.md "$VERSION"
 
       - name: Clean up temporary files
@@ -117,8 +126,9 @@ jobs:
       - name: Commit changes to release branch
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION_INPUT: ${{ github.event.inputs.version }}
         run: |
-          VERSION="${{ github.event.inputs.version }}"
+          VERSION="$VERSION_INPUT"
           BRANCH="release/v${VERSION}"
 
           git checkout -b "$BRANCH"
@@ -129,8 +139,9 @@ jobs:
       - name: Create PR
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION_INPUT: ${{ github.event.inputs.version }}
         run: |
-          VERSION="${{ github.event.inputs.version }}"
+          VERSION="$VERSION_INPUT"
           BRANCH="release/v${VERSION}"
 
           # Check if PR already exists
@@ -168,8 +179,10 @@ jobs:
           echo "✅ Created PR for v${VERSION}"
 
       - name: Summary
+        env:
+          VERSION_INPUT: ${{ github.event.inputs.version }}
         run: |
-          VERSION="${{ github.event.inputs.version }}"
+          VERSION="$VERSION_INPUT"
           BRANCH="release/v${VERSION}"
           echo ""
           echo "═══════════════════════════════════════"

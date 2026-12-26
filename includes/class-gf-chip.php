@@ -1123,24 +1123,13 @@ class GF_Chip extends GFPaymentAddOn {
 	 * @return array
 	 */
 	public static function build_renewal_purchase_params( $credentials, $entry, $amount_cents, $product_name, $email, $full_name, $timezone, $callback_token = '' ) {
-		$callback_args = array(
-			'callback' => 'gravityformschip',
-			'entry_id' => rgar( $entry, 'id' ),
-		);
-		if ( '' !== (string) $callback_token ) {
-			$callback_args['chip_cb'] = (string) $callback_token;
-		}
-
 		return array(
 			'creator_agent'    => 'Gravity Forms: ' . ( defined( 'GF_CHIP_MODULE_VERSION' ) ? GF_CHIP_MODULE_VERSION : '' ),
 			'reference'        => (string) rgar( $entry, 'id' ),
 			'platform'         => 'gravityforms',
 			'send_receipt'     => false,
 			'brand_id'         => rgar( $credentials, 'brand_id' ),
-			'success_callback' => add_query_arg(
-				$callback_args,
-				home_url( '/' )
-			),
+			'success_callback' => self::build_callback_url( rgar( $entry, 'id' ), $callback_token ),
 			'client'           => array(
 				'email'     => $email,
 				'full_name' => $full_name,
@@ -1980,11 +1969,13 @@ class GF_Chip extends GFPaymentAddOn {
 
 		// Get CHIP Payment ID. A pending_charge renewal has its own purchase
 		// id in chip_pending_payment_id; its callback settles that cycle
-		// instead of the original purchase.
-		$payment_id = (string) gform_get_meta( $entry_id, 'chip_pending_payment_id' );
-		if ( '' === $payment_id ) {
-			$payment_id = (string) gform_get_meta( $entry_id, 'chip_payment_id' );
-		}
+		// instead of the original purchase. A card-update purchase can call
+		// back before the customer returns, so its recorded purchase id is
+		// resolved the same way when it was a settling update. A purchase
+		// already retired by the browser return is also resolved here so the
+		// late callback is recognised and ignored instead of being mistaken
+		// for the original purchase.
+		$payment_id = $this->resolve_callback_payment_id( $entry_id );
 
 		$chip_payment = $chip->get_payment( $payment_id );
 
@@ -2004,15 +1995,102 @@ class GF_Chip extends GFPaymentAddOn {
 
 		// Acquire per-payment lock to prevent duplicate processing (allows other payments to run in parallel).
 		$lock_name = 'chip_gf_payment_' . $payment_id;
-		$GLOBALS['wpdb']->get_results( $GLOBALS['wpdb']->prepare( 'SELECT GET_LOCK(%s, 15)', $lock_name ) );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- MySQL advisory lock, same pattern the renewal path uses.
+		$acquired = $GLOBALS['wpdb']->get_var( $GLOBALS['wpdb']->prepare( 'SELECT GET_LOCK(%s, 15)', $lock_name ) );
 
-		if ( $this->is_duplicate_callback( $payment_id ) ) {
+		if ( '1' !== (string) $acquired ) {
+			$this->log_debug( __METHOD__ . '(): could not acquire payment lock for entry #' . $entry_id );
+			return null;
+		}
+
+		// Re-read the entry and settlement markers after acquiring the lock:
+		// the browser return may have settled this purchase while this
+		// callback waited for the lock.
+		$current_payment_id = $this->resolve_callback_payment_id( $entry_id );
+
+		if ( $this->callback_should_abort( $entry_id, $payment_id ) || $current_payment_id !== $payment_id || $this->is_duplicate_callback( $payment_id ) ) {
 			$action['abort_callback'] = 'true';
 		}
 
 		$this->log_debug( 'End of ' . __METHOD__ . '(): params return value: ' . wp_json_encode( $action ) );
 
 		return $action;
+	}
+
+	/**
+	 * Resolves which purchase a callback for an entry belongs to.
+	 *
+	 * Pending renewals and settling card updates have their own purchase ids;
+	 * a purchase retired by the browser return is kept in the resolution so
+	 * a late callback is ignored instead of falling back to the initial
+	 * purchase.
+	 *
+	 * @param int $entry_id Entry id.
+	 * @return string
+	 */
+	private function resolve_callback_payment_id( $entry_id ) {
+		$payment_id = (string) gform_get_meta( $entry_id, 'chip_pending_payment_id' );
+
+		if ( '' === $payment_id ) {
+			$update_purchase_id = (string) gform_get_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_PURCHASE );
+
+			if ( '' !== $update_purchase_id && '1' === (string) gform_get_meta( $entry_id, 'chip_card_update_settling' ) ) {
+				$payment_id = $update_purchase_id;
+			}
+		}
+
+		if ( '' === $payment_id ) {
+			$browser_settled = GF_Chip_Card_Update_Flow::latest_browser_settled( $entry_id );
+
+			if ( '' !== $browser_settled ) {
+				$payment_id = $browser_settled;
+			}
+		}
+
+		if ( '' === $payment_id ) {
+			$payment_id = (string) gform_get_meta( $entry_id, 'chip_payment_id' );
+		}
+
+		return $payment_id;
+	}
+
+	/**
+	 * Whether a callback must be aborted after re-reading the entry markers.
+	 *
+	 * A card-update purchase retired by the browser return is ignored unless
+	 * it is the pending purchase that still needs its settlement callback.
+	 *
+	 * @param int    $entry_id   Entry id.
+	 * @param string $payment_id Purchase id.
+	 * @return bool
+	 */
+	private function callback_should_abort( $entry_id, $payment_id ) {
+		$payment_id = (string) $payment_id;
+
+		if ( '' === $payment_id ) {
+			return true;
+		}
+
+		$pending_id = (string) gform_get_meta( $entry_id, 'chip_pending_payment_id' );
+		$update_id  = (string) gform_get_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_PURCHASE );
+		$settling   = '1' === (string) gform_get_meta( $entry_id, 'chip_card_update_settling' );
+		$stored_id  = (string) gform_get_meta( $entry_id, 'chip_payment_id' );
+
+		$is_pending = '' !== $pending_id && hash_equals( $pending_id, $payment_id );
+		$is_update  = '' !== $update_id && $settling && hash_equals( $update_id, $payment_id );
+
+		if ( $is_pending || $is_update ) {
+			return false;
+		}
+
+		if ( GF_Chip_Card_Update_Flow::is_browser_settled( $entry_id, $payment_id ) ) {
+			return true;
+		}
+
+		// No marker still owns this purchase id (for example a pending
+		// renewal settled by another request), so do not fall through to the
+		// initial-payment path.
+		return '' === $stored_id || ! hash_equals( $stored_id, $payment_id );
 	}
 
 	/**
@@ -2058,7 +2136,10 @@ class GF_Chip extends GFPaymentAddOn {
 		}
 		$stored_payment_id  = (string) gform_get_meta( $entry_id, 'chip_payment_id' );
 		$pending_payment_id = (string) gform_get_meta( $entry_id, 'chip_pending_payment_id' );
-		if ( $stored_payment_id !== (string) $payment_id && $pending_payment_id !== (string) $payment_id ) {
+		$update_payment_id  = (string) gform_get_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_PURCHASE );
+		$update_settling    = '' !== $update_payment_id && '1' === (string) gform_get_meta( $entry_id, 'chip_card_update_settling' );
+		$browser_settled    = GF_Chip_Card_Update_Flow::is_browser_settled( $entry_id, (string) $payment_id );
+		if ( $stored_payment_id !== (string) $payment_id && $pending_payment_id !== (string) $payment_id && ! ( $update_settling && $update_payment_id === (string) $payment_id ) && ! $browser_settled ) {
 			$this->log_debug( __METHOD__ . "(): Entry #{$entry_id} payment ids do not match payload id {$payment_id}." );
 			return null;
 		}
@@ -2123,8 +2204,20 @@ class GF_Chip extends GFPaymentAddOn {
 
 		// Acquire per-payment lock (allows other payments to run in parallel).
 		$lock_name = 'chip_gf_payment_' . $payment_id;
-		$GLOBALS['wpdb']->get_results( $GLOBALS['wpdb']->prepare( 'SELECT GET_LOCK(%s, 15)', $lock_name ) );
-		if ( $this->is_duplicate_callback( $payment_id ) ) {
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- MySQL advisory lock, same pattern the renewal path uses.
+		$acquired = $GLOBALS['wpdb']->get_var( $GLOBALS['wpdb']->prepare( 'SELECT GET_LOCK(%s, 15)', $lock_name ) );
+
+		if ( '1' !== (string) $acquired ) {
+			$this->log_debug( __METHOD__ . '(): could not acquire payment lock for entry #' . $entry_id );
+			return null;
+		}
+
+		// Re-read the entry and settlement markers after acquiring the lock:
+		// the browser return may have settled this purchase while the webhook
+		// waited for the lock.
+		$current_payment_id = $this->resolve_callback_payment_id( $entry_id );
+
+		if ( $this->callback_should_abort( $entry_id, $payment_id ) || $current_payment_id !== (string) $payment_id || $this->is_duplicate_callback( $payment_id ) ) {
 			$action['abort_callback'] = 'true';
 		}
 
@@ -2379,6 +2472,31 @@ class GF_Chip extends GFPaymentAddOn {
 	 */
 	private static function build_confirmation_hash( $entry_id, $form_id, $nonce ) {
 		return wp_hash( 'chip_confirmation|' . (int) $entry_id . '|' . (int) $form_id . '|' . (string) $nonce );
+	}
+
+	/**
+	 * Builds the authenticated server callback URL for a purchase.
+	 *
+	 * CHIP echoes the callback URL back verbatim, so the per-entry token
+	 * travels with it. The card-update settling purchase uses this same URL
+	 * as the renewal path, so a pending_charge can be settled by CHIP's
+	 * callback even when the customer never returns to the browser page.
+	 *
+	 * @param int    $entry_id       Entry ID.
+	 * @param string $callback_token Per-entry callback token, or ''.
+	 * @return string
+	 */
+	public static function build_callback_url( $entry_id, $callback_token = '' ) {
+		$args = array(
+			'callback' => 'gravityformschip',
+			'entry_id' => (int) $entry_id,
+		);
+
+		if ( '' !== (string) $callback_token ) {
+			$args['chip_cb'] = (string) $callback_token;
+		}
+
+		return add_query_arg( $args, home_url( '/' ) );
 	}
 
 	/**
@@ -3206,8 +3324,29 @@ class GF_Chip extends GFPaymentAddOn {
 		// never run subscription activation against it.
 		$pending_id = (string) gform_get_meta( $entry_id, 'chip_pending_payment_id' );
 		$tx_id      = (string) rgar( $action, 'transaction_id' );
+
+		// A settling card-update purchase can call back before the customer's
+		// browser returns, so it is identified by its recorded purchase id
+		// rather than a pending marker that only the return trip writes.
+		$update_id = (string) gform_get_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_PURCHASE );
+		if ( '' !== $update_id && '' !== $tx_id && hash_equals( $update_id, $tx_id ) && '1' === (string) gform_get_meta( $entry_id, 'chip_card_update_settling' ) ) {
+			$this->complete_card_update_purchase( $entry, $feed, $action );
+
+			return true;
+		}
+
 		if ( '' !== $pending_id && '' !== $tx_id && hash_equals( $pending_id, $tx_id ) ) {
 			$this->complete_pending_renewal( $entry, $feed, $action );
+
+			return true;
+		}
+
+		// A card-update purchase retired by the browser return must be
+		// ignored here even when its callback started before the return
+		// cleared the card-update markers. Falling through would treat it as
+		// a fresh initial payment and overwrite the subscription entry.
+		if ( '' !== $tx_id && GF_Chip_Card_Update_Flow::is_browser_settled( $entry_id, $tx_id ) ) {
+			$this->log_debug( __METHOD__ . '(): ignoring callback for card-update purchase #' . $tx_id . ' already retired by the browser return.' );
 
 			return true;
 		}
@@ -3227,6 +3366,53 @@ class GF_Chip extends GFPaymentAddOn {
 		$this->maybe_activate_subscription( $entry, $feed, $action );
 
 		return true;
+	}
+
+	/**
+	 * Settles a card-update purchase whose server callback arrived before
+	 * the customer returned to the signed link.
+	 *
+	 * The purchase response is fetched so the new token and amount can be
+	 * applied through the same settlement path the return trip uses. The
+	 * update markers stay in place with META_UPDATE_SETTLED set: the browser
+	 * return then only renders success instead of applying the cycle twice.
+	 *
+	 * @param array $entry  Entry.
+	 * @param array $feed   Payment feed.
+	 * @param array $action Callback action.
+	 * @return void
+	 */
+	private function complete_card_update_purchase( $entry, $feed, $action ) {
+		$entry_id    = (int) rgar( $entry, 'id' );
+		$purchase_id = (string) rgar( $action, 'transaction_id' );
+
+		if ( '' === $purchase_id ) {
+			$this->log_debug( __METHOD__ . '(): missing purchase id for entry #' . $entry_id );
+			return;
+		}
+
+		$settled_for = (string) gform_get_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_SETTLED );
+		if ( '' !== $settled_for && hash_equals( $settled_for, $purchase_id ) ) {
+			return;
+		}
+
+		$full_entry = GF_Chip_Card_Update_Page::load_subscription_entry( $entry_id );
+
+		if ( null === $full_entry ) {
+			$this->log_debug( __METHOD__ . '(): entry #' . $entry_id . ' is not a subscription entry' );
+			return;
+		}
+
+		$credentials = $this->get_credentials_for_feed( $feed );
+		$client      = GF_CHIP_API::get_instance( $credentials['secret_key'], $credentials['brand_id'] );
+		$purchase    = $client->get_payment( $purchase_id );
+
+		if ( ! GF_Chip_Card_Update_Flow::is_completed( $purchase ) ) {
+			$this->log_debug( __METHOD__ . '(): card-update purchase #' . $purchase_id . ' is not complete' );
+			return;
+		}
+
+		GF_Chip_Card_Update_Page::settle_from_callback( $entry_id, $full_entry, $feed, $purchase, $client );
 	}
 
 	/**
@@ -3250,11 +3436,35 @@ class GF_Chip extends GFPaymentAddOn {
 		$final_cycle  = '1' === (string) gform_get_meta( $entry_id, 'chip_pending_final_cycle' );
 		$early_charge = '1' === (string) gform_get_meta( $entry_id, 'chip_pending_early' );
 
+		// Cancellation and expiry are terminal. A pending charge that settles
+		// afterwards is still recorded for reconciliation, but it must not
+		// overwrite the operator's terminal state with active/expired.
+		$state = (string) gform_get_meta( $entry_id, 'chip_sub_status' );
+		if ( '' === $state ) {
+			$state = (string) rgar( $entry, 'chip_sub_status' );
+		}
+		$terminal = in_array( $state, array( 'cancelled', 'expired' ), true );
+
 		$this->record_renewal_payment( $entry, $purchase_id, $amount_cents );
 
 		gform_delete_meta( $entry_id, 'chip_pending_payment_id' );
 		gform_delete_meta( $entry_id, 'chip_pending_final_cycle' );
 		gform_delete_meta( $entry_id, 'chip_pending_early' );
+
+		if ( $terminal ) {
+			$this->add_note(
+				$entry_id,
+				sprintf(
+					/* translators: %s: terminal subscription state. */
+					esc_html__( 'Pending renewal charge settled after the subscription was %s. The subscription state was left unchanged and the payment recorded for reconciliation.', 'chip-for-gravity-forms' ),
+					esc_html( $state )
+				),
+				'error'
+			);
+
+			return;
+		}
+
 		gform_update_meta( $entry_id, 'chip_sub_retry_count', 0, $form_id );
 		gform_update_meta( $entry_id, 'chip_sub_last_payment', gmdate( 'Y-m-d H:i:s' ), $form_id );
 

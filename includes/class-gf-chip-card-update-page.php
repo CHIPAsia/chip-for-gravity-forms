@@ -531,6 +531,15 @@ class GF_Chip_Card_Update_Page {
 			home_url( '/' )
 		);
 
+		// The same authenticated server callback the renewal path uses. A
+		// settling card update can come back pending_charge: the token is
+		// issued but the money settles asynchronously, and only this callback
+		// can record that cycle if the customer never returns to our page.
+		$callback_url = GF_Chip::build_callback_url(
+			$entry_id,
+			GF_Chip::get_callback_token( $entry_id, (int) rgar( $entry, 'form_id' ) )
+		);
+
 		$client = GF_Chip_API::get_instance( $credentials['secret_key'], $credentials['brand_id'] );
 
 		// Serialise starts per entry and reuse a live purchase. Without this
@@ -561,11 +570,13 @@ class GF_Chip_Card_Update_Page {
 					} else {
 						gform_delete_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_PURCHASE );
 						gform_delete_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_CHECKOUT );
+						gform_delete_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_SETTLED );
 						gform_delete_meta( $entry_id, 'chip_card_update_settling' );
 					}
 				} elseif ( '' !== $existing_id ) {
 					gform_delete_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_PURCHASE );
 					gform_delete_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_CHECKOUT );
+					gform_delete_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_SETTLED );
 					gform_delete_meta( $entry_id, 'chip_card_update_settling' );
 				}
 
@@ -581,6 +592,7 @@ class GF_Chip_Card_Update_Page {
 							// read from the entry, never from the request.
 							'email'        => $recipient,
 							'full_name'    => self::resolve_customer_name( $entry ),
+							'callback_url' => $view['settling'] ? $callback_url : '',
 						)
 					);
 
@@ -594,6 +606,7 @@ class GF_Chip_Card_Update_Page {
 						// return trip can be matched without trusting a request parameter.
 						gform_update_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_PURCHASE, $response['id'] );
 						gform_update_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_CHECKOUT, (string) $response['checkout_url'] );
+						gform_delete_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_SETTLED );
 						gform_update_meta( $entry_id, 'chip_card_update_settling', $view['settling'] ? '1' : '0' );
 						$checkout = (string) $response['checkout_url'];
 					}
@@ -633,11 +646,43 @@ class GF_Chip_Card_Update_Page {
 	/**
 	 * Settles the return trip from CHIP.
 	 *
+	 * Serialised with the server callback on the same per-payment lock: both
+	 * paths read and write the same card-update markers, so they must not
+	 * overlap. The markers are re-read after the lock is acquired because a
+	 * callback may have settled the purchase while this request waited.
+	 *
 	 * @param int    $entry_id    Entry id.
 	 * @param string $purchase_id Purchase id from the redirect.
 	 * @return void
 	 */
 	private static function finish_purchase( $entry_id, $purchase_id ) {
+		$lock_name = 'chip_gf_payment_' . $purchase_id;
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- MySQL advisory lock shared with the callback path.
+		$acquired = $GLOBALS['wpdb']->get_var( $GLOBALS['wpdb']->prepare( 'SELECT GET_LOCK(%s, 15)', $lock_name ) );
+
+		if ( '1' !== (string) $acquired ) {
+			self::render_error( 'busy' );
+			return;
+		}
+
+		try {
+			self::finish_purchase_locked( $entry_id, $purchase_id );
+		} finally {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- releasing the advisory lock above.
+			$GLOBALS['wpdb']->get_results( $GLOBALS['wpdb']->prepare( 'SELECT RELEASE_LOCK(%s)', $lock_name ) );
+		}
+	}
+
+	/**
+	 * Applies the browser return while holding the per-payment lock.
+	 *
+	 * @param int    $entry_id    Entry id.
+	 * @param string $purchase_id Purchase id from the redirect.
+	 * @return void
+	 */
+	private static function finish_purchase_locked( $entry_id, $purchase_id ) {
+		// Re-read everything after acquiring the lock: a callback may have
+		// settled the purchase while this request was waiting for the lock.
 		$entry = self::load_subscription_entry( $entry_id );
 
 		if ( null === $entry ) {
@@ -663,7 +708,7 @@ class GF_Chip_Card_Update_Page {
 		}
 
 		$credentials = GF_Chip::get_instance()->get_credentials_for_feed( $feed );
-		$client      = GF_Chip_API::get_instance( $credentials['secret_key'], $credentials['brand_id'] );
+		$client      = GF_CHIP_API::get_instance( $credentials['secret_key'], $credentials['brand_id'] );
 		$purchase    = $client->get_payment( $purchase_id );
 
 		if ( ! GF_Chip_Card_Update_Flow::is_completed( $purchase ) ) {
@@ -672,8 +717,27 @@ class GF_Chip_Card_Update_Page {
 		}
 
 		$was_settling = '1' === (string) gform_get_meta( $entry_id, 'chip_card_update_settling' );
-		$plan         = GF_Chip_Card_Update_Flow::plan_settlement( $purchase, $was_settling );
-		$form_id      = rgar( $entry, 'form_id' );
+
+		// The server callback may have settled this purchase before the
+		// customer's browser came back. Do not apply the cycle a second time:
+		// show the success screen and retire the link.
+		$settled_for = (string) gform_get_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_SETTLED );
+
+		if ( '' !== $settled_for && hash_equals( $settled_for, $purchase_id ) ) {
+			$plan            = GF_Chip_Card_Update_Flow::plan_settlement( $purchase, $was_settling );
+			$stored_status   = (string) gform_get_meta( $entry_id, 'chip_sub_status' );
+			$plan['status']  = '' !== $stored_status ? $stored_status : $plan['status'];
+			$plan['settled'] = GF_Chip_Card_Update_Flow::collected_payment( $purchase );
+
+			// Retain the purchase id before clearing the journey so a callback
+			// already in flight ignores it instead of falling through to the
+			// initial-payment path.
+			GF_Chip_Card_Update_Flow::record_browser_settled( $entry_id, $purchase_id, rgar( $entry, 'form_id' ) );
+			self::clear_update_journey( $entry_id );
+			GF_Chip_Card_Update::consume_link( $entry_id );
+			self::render_success( $plan );
+			return;
+		}
 
 		// Re-apply the eligibility rule the start path applies. The link is a
 		// capability that can outlive the state it was issued for, and writing
@@ -683,6 +747,51 @@ class GF_Chip_Card_Update_Page {
 			self::render_error( 'subscription is no longer eligible' );
 			return;
 		}
+
+		$plan = self::apply_settlement( $entry_id, $entry, $feed, $purchase, $was_settling, $client );
+
+		if ( null === $plan ) {
+			GF_Chip_Card_Update::consume_link( $entry_id );
+			self::render_error( 'subscription is no longer eligible' );
+			return;
+		}
+
+		// Retain the purchase id before clearing the journey so a callback
+		// already in flight ignores it instead of falling through to the
+		// initial-payment path. The settled marker also keeps a callback
+		// that races the cleanup idempotent.
+		gform_update_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_SETTLED, $purchase_id, rgar( $entry, 'form_id' ) );
+		GF_Chip_Card_Update_Flow::record_browser_settled( $entry_id, $purchase_id, rgar( $entry, 'form_id' ) );
+		self::clear_update_journey( $entry_id );
+
+		// The link has done its job.
+		GF_Chip_Card_Update::consume_link( $entry_id );
+
+		self::render_success( $plan );
+	}
+
+	/**
+	 * Applies the settlement writes for a completed card-update purchase.
+	 *
+	 * Shared by the browser return and the server callback so a purchase that
+	 * settles before the customer returns records the same token, schedule,
+	 * pending marker and transaction as one settled on the return trip.
+	 *
+	 * @param int    $entry_id     Entry id.
+	 * @param array  $entry        Hydrated entry.
+	 * @param array  $feed         Payment feed.
+	 * @param mixed  $purchase     Decoded CHIP purchase response.
+	 * @param bool   $was_settling Whether this update collected an outstanding cycle.
+	 * @param object $client       CHIP API client.
+	 * @return array|null Settlement plan, or null when the subscription is terminal.
+	 */
+	private static function apply_settlement( $entry_id, $entry, $feed, $purchase, $was_settling, $client ) {
+		if ( in_array( GF_Chip::get_subscription_state( $entry ), array( 'cancelled', 'expired' ), true ) ) {
+			return null;
+		}
+
+		$plan    = GF_Chip_Card_Update_Flow::plan_settlement( $purchase, $was_settling );
+		$form_id = rgar( $entry, 'form_id' );
 
 		// The old token must be revoked at CHIP before we drop our only
 		// reference to it, or it stays live with nothing tracking it.
@@ -697,43 +806,17 @@ class GF_Chip_Card_Update_Page {
 			gform_update_meta( $entry_id, 'chip_recurring_token', $plan['token'], $form_id );
 		}
 
-		gform_update_meta( $entry_id, 'chip_sub_status', $plan['status'], $form_id );
-		gform_update_meta( $entry_id, 'chip_sub_retry_count', $plan['retry_count'], $form_id );
+		$app                 = GF_Chip::get_instance();
+		$settled_immediately = $plan['settled'] && GF_Chip_Card_Update_Flow::collected_payment( $purchase );
 
-		$app = GF_Chip::get_instance();
-
-		if ( $plan['settled'] && GF_Chip_Card_Update_Flow::collected_payment( $purchase ) ) {
-			gform_update_meta( $entry_id, 'chip_sub_last_payment', gmdate( 'Y-m-d H:i:s' ), $form_id );
-
-			// Record the money the same way the renewal path does. Without this
-			// the entry's transaction_id still named the previous purchase, so
-			// the Refund button refunded a different transaction from the one
-			// that holds the money.
-			$amount = isset( $purchase['purchase']['total'] ) ? ( (int) $purchase['purchase']['total'] ) / 100 : 0;
-			$live   = GFAPI::get_entry( $entry_id );
-
-			if ( is_array( $live ) ) {
-				$live['transaction_id'] = (string) $purchase['id'];
-				$live['payment_amount'] = $amount;
-				$live['payment_date']   = gmdate( 'Y-m-d H:i:s' );
-				GFAPI::update_entry( $live );
-			}
-
-			$app->insert_transaction(
-				$entry_id,
-				'payment',
-				(string) $purchase['id'],
-				$amount,
-				true,
-				(string) $purchase['id']
-			);
-
+		if ( $plan['settled'] ) {
 			// Consume the cycle this settlement paid for and move the renewal
 			// schedule forward, otherwise cron charges the same cycle again.
+			// A pending_charge has already been initiated at CHIP, so the
+			// schedule must advance now too; the payment itself is recorded
+			// when its callback settles the pending marker.
 			$schedule = GF_Chip_Card_Update_Flow::plan_schedule_after_settlement( $entry, $feed );
 
-			$plan['status'] = $schedule['status'];
-			gform_update_meta( $entry_id, 'chip_sub_status', $schedule['status'], $form_id );
 			gform_update_meta( $entry_id, 'chip_sub_remaining', $schedule['remaining'], $form_id );
 
 			if ( 'expired' === $schedule['status'] ) {
@@ -743,11 +826,62 @@ class GF_Chip_Card_Update_Page {
 				gform_update_meta( $entry_id, 'chip_sub_next_payment', $schedule['next_payment'], $form_id );
 				gform_update_meta( $entry_id, 'chip_sub_due_anchor', $schedule['due_anchor'], $form_id );
 			}
-		}
 
-		gform_delete_meta( $entry_id, 'chip_card_update_settling' );
-		gform_delete_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_PURCHASE );
-		gform_delete_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_CHECKOUT );
+			if ( $settled_immediately ) {
+				gform_update_meta( $entry_id, 'chip_sub_last_payment', gmdate( 'Y-m-d H:i:s' ), $form_id );
+				gform_update_meta( $entry_id, 'chip_sub_retry_count', $plan['retry_count'], $form_id );
+
+				// Record the money the same way the renewal path does. Without this
+				// the entry's transaction_id still named the previous purchase, so
+				// the Refund button refunded a different transaction from the one
+				// that holds the money.
+				$amount = isset( $purchase['purchase']['total'] ) ? ( (int) $purchase['purchase']['total'] ) / 100 : 0;
+				$live   = GFAPI::get_entry( $entry_id );
+
+				if ( is_array( $live ) ) {
+					$live['transaction_id'] = (string) $purchase['id'];
+					$live['payment_amount'] = $amount;
+					$live['payment_date']   = gmdate( 'Y-m-d H:i:s' );
+					GFAPI::update_entry( $live );
+				}
+
+				$app->insert_transaction(
+					$entry_id,
+					'payment',
+					(string) $purchase['id'],
+					$amount,
+					true,
+					(string) $purchase['id']
+				);
+
+				$plan['status'] = $schedule['status'];
+				gform_update_meta( $entry_id, 'chip_sub_status', $schedule['status'], $form_id );
+			} else {
+				// pending_charge: the gateway has initiated the collection but
+				// has not settled it yet. Keep the subscription out of the
+				// cron's chargeable set and hand the recorded purchase to the
+				// callback path so it can settle this cycle exactly once.
+				gform_update_meta( $entry_id, 'chip_sub_status', 'pending', $form_id );
+				gform_update_meta( $entry_id, 'chip_pending_payment_id', (string) $purchase['id'], $form_id );
+				gform_update_meta( $entry_id, 'chip_pending_final_cycle', 'expired' === $schedule['status'] ? '1' : '0', $form_id );
+				gform_update_meta( $entry_id, 'chip_pending_early', '0', $form_id );
+
+				$plan['status']  = 'pending';
+				$plan['settled'] = false;
+			}
+		} else {
+			// A token-only swap must not overwrite a pending payment already
+			// in flight: cron excludes `pending`, and flipping to active would
+			// let it charge the next cycle while this one is still settling.
+			$status = GF_Chip_Card_Update_Flow::preserve_pending_status(
+				$plan['status'],
+				gform_get_meta( $entry_id, 'chip_pending_payment_id' )
+			);
+
+			gform_update_meta( $entry_id, 'chip_sub_status', $status, $form_id );
+			gform_update_meta( $entry_id, 'chip_sub_retry_count', $plan['retry_count'], $form_id );
+			$plan['status'] = $status;
+		}
 
 		$app->add_note(
 			$entry_id,
@@ -758,10 +892,65 @@ class GF_Chip_Card_Update_Page {
 			)
 		);
 
-		// The link has done its job.
-		GF_Chip_Card_Update::consume_link( $entry_id );
+		return $plan;
+	}
 
-		self::render_success( $plan );
+	/**
+	 * Settles a card-update purchase from its authenticated server callback.
+	 *
+	 * A callback can arrive before the customer's browser returns to the
+	 * signed link (or when it never does). Applying the settlement here means
+	 * the money, token and schedule are recorded either way; the return trip
+	 * then sees META_UPDATE_SETTLED and only renders the success screen.
+	 *
+	 * @param int    $entry_id Entry id.
+	 * @param array  $entry    Hydrated entry.
+	 * @param array  $feed     Payment feed.
+	 * @param mixed  $purchase Decoded CHIP purchase response.
+	 * @param object $client   CHIP API client.
+	 * @return array|null Plan on settlement, null when nothing was settled.
+	 */
+	public static function settle_from_callback( $entry_id, $entry, $feed, $purchase, $client ) {
+		$purchase_id = is_array( $purchase ) && ! empty( $purchase['id'] ) ? (string) $purchase['id'] : '';
+		$recorded    = (string) gform_get_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_PURCHASE );
+
+		if ( '' === $purchase_id || '' === $recorded || ! hash_equals( $recorded, $purchase_id ) ) {
+			return null;
+		}
+
+		$settled_for = (string) gform_get_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_SETTLED );
+
+		if ( '' !== $settled_for && hash_equals( $settled_for, $purchase_id ) ) {
+			return null;
+		}
+
+		if ( ! GF_Chip_Card_Update_Flow::is_completed( $purchase ) ) {
+			return null;
+		}
+
+		$was_settling = '1' === (string) gform_get_meta( $entry_id, 'chip_card_update_settling' );
+		$plan         = self::apply_settlement( $entry_id, $entry, $feed, $purchase, $was_settling, $client );
+
+		if ( null === $plan ) {
+			return null;
+		}
+
+		gform_update_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_SETTLED, $purchase_id, rgar( $entry, 'form_id' ) );
+
+		return $plan;
+	}
+
+	/**
+	 * Clears the per-journey meta once a card update is complete.
+	 *
+	 * @param int $entry_id Entry id.
+	 * @return void
+	 */
+	private static function clear_update_journey( $entry_id ) {
+		gform_delete_meta( $entry_id, 'chip_card_update_settling' );
+		gform_delete_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_PURCHASE );
+		gform_delete_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_CHECKOUT );
+		gform_delete_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_SETTLED );
 	}
 
 	/**

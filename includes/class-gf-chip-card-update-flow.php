@@ -40,6 +40,30 @@ class GF_Chip_Card_Update_Flow {
 	const META_UPDATE_CHECKOUT = 'chip_card_update_checkout_url';
 
 	/**
+	 * Entry meta key recording a card-update purchase already settled by its
+	 * server callback, so the browser return does not settle it twice.
+	 *
+	 * @var string
+	 */
+	const META_UPDATE_SETTLED = 'chip_card_update_settled';
+
+	/**
+	 * Entry meta key retaining card-update purchases retired by the browser
+	 * return, so a callback request that started before the return ignores
+	 * them instead of falling through to the initial-payment path.
+	 *
+	 * @var string
+	 */
+	const META_UPDATE_BROWSER_SETTLED = 'chip_card_update_browser_settled';
+
+	/**
+	 * Maximum number of browser-settled purchase ids retained per entry.
+	 *
+	 * @var int
+	 */
+	const MAX_BROWSER_SETTLED_IDS = 20;
+
+	/**
 	 * Product name shown at CHIP when settling an outstanding cycle.
 	 *
 	 * @var string
@@ -135,6 +159,8 @@ class GF_Chip_Card_Update_Flow {
 	 *     @type string $brand_id     Brand the purchase belongs to.
 	 *     @type string $email        Customer email, read from the entry.
 	 *     @type string $full_name    Customer name, read from the entry.
+	 *     @type string $callback_url Authenticated server callback for settling
+	 *                                purchases; only used when amount > 0.
 	 * }
 	 * @return array
 	 */
@@ -147,8 +173,9 @@ class GF_Chip_Card_Update_Flow {
 		$brand_id     = (string) rgar( $args, 'brand_id' );
 		$email        = (string) rgar( $args, 'email' );
 		$full_name    = (string) rgar( $args, 'full_name' );
+		$callback_url = (string) rgar( $args, 'callback_url' );
 
-		return array(
+		$params = array(
 			// CHIP rejects the purchase outright without this — the field is
 			// required on the create call, not inferred from the credentials
 			// the client was constructed with.
@@ -180,6 +207,37 @@ class GF_Chip_Card_Update_Flow {
 				),
 			),
 		);
+
+		// A settling update can return pending_charge on the hosted page: the
+		// token is issued but the money is only collected later. Without a
+		// server callback that pending cycle is never settled, so mirror the
+		// authenticated callback the renewal path uses. Token-only swaps never
+		// move money and do not need one.
+		if ( $amount_cents > 0 && '' !== $callback_url ) {
+			$params['success_callback'] = $callback_url;
+		}
+
+		return $params;
+	}
+
+	/**
+	 * Status to store after a card update that did not itself settle a charge.
+	 *
+	 * A pending payment already in flight is authoritative: a token-only card
+	 * swap must not flip the subscription to active while that charge is still
+	 * waiting for its callback, or cron can schedule (and charge) the next
+	 * cycle before the pending payment settles.
+	 *
+	 * @param string $planned_status     Status the update would otherwise store.
+	 * @param mixed  $pending_payment_id Pending purchase id, or ''.
+	 * @return string
+	 */
+	public static function preserve_pending_status( $planned_status, $pending_payment_id ) {
+		if ( '' !== trim( (string) $pending_payment_id ) ) {
+			return 'pending';
+		}
+
+		return (string) $planned_status;
 	}
 
 	/**
@@ -294,6 +352,119 @@ class GF_Chip_Card_Update_Flow {
 		}
 
 		return '1' !== (string) $already_settled;
+	}
+
+	/**
+	 * Returns the purchase ids previously retired by the browser return.
+	 *
+	 * @param int $entry_id Entry id.
+	 * @return array
+	 */
+	public static function browser_settled_ids( $entry_id ) {
+		$raw = (string) gform_get_meta( (int) $entry_id, self::META_UPDATE_BROWSER_SETTLED );
+
+		if ( '' === trim( $raw ) ) {
+			return array();
+		}
+
+		$decoded = json_decode( $raw, true );
+
+		if ( ! is_array( $decoded ) ) {
+			return array( $raw );
+		}
+
+		$ids = array();
+
+		foreach ( $decoded as $id ) {
+			$id = trim( (string) $id );
+
+			if ( '' !== $id ) {
+				$ids[] = $id;
+			}
+		}
+
+		return $ids;
+	}
+
+	/**
+	 * Whether a card-update purchase was already retired by the browser
+	 * return.
+	 *
+	 * @param int    $entry_id    Entry id.
+	 * @param string $purchase_id Purchase id.
+	 * @return bool
+	 */
+	public static function is_browser_settled( $entry_id, $purchase_id ) {
+		$purchase_id = (string) $purchase_id;
+
+		if ( '' === $purchase_id ) {
+			return false;
+		}
+
+		foreach ( self::browser_settled_ids( $entry_id ) as $id ) {
+			if ( hash_equals( $id, $purchase_id ) ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Most recent card-update purchase retired by the browser return.
+	 *
+	 * @param int $entry_id Entry id.
+	 * @return string
+	 */
+	public static function latest_browser_settled( $entry_id ) {
+		$ids = self::browser_settled_ids( $entry_id );
+
+		if ( empty( $ids ) ) {
+			return '';
+		}
+
+		return (string) $ids[ count( $ids ) - 1 ];
+	}
+
+	/**
+	 * Records a card-update purchase retired by the browser return.
+	 *
+	 * The list is kept (rather than only the latest id) so a callback that
+	 * was already in flight for an earlier purchase is still recognised as
+	 * handled after the customer starts another card update.
+	 *
+	 * @param int      $entry_id    Entry id.
+	 * @param string   $purchase_id Purchase id.
+	 * @param int|null $form_id     Form id, for gform_update_meta.
+	 * @return void
+	 */
+	public static function record_browser_settled( $entry_id, $purchase_id, $form_id = null ) {
+		$purchase_id = trim( (string) $purchase_id );
+
+		if ( '' === $purchase_id ) {
+			return;
+		}
+
+		$ids = array();
+
+		foreach ( self::browser_settled_ids( $entry_id ) as $id ) {
+			if ( ! hash_equals( $id, $purchase_id ) ) {
+				$ids[] = $id;
+			}
+		}
+
+		$ids[] = $purchase_id;
+
+		if ( count( $ids ) > self::MAX_BROWSER_SETTLED_IDS ) {
+			$ids = array_slice( $ids, -self::MAX_BROWSER_SETTLED_IDS );
+		}
+
+		gform_update_meta(
+			(int) $entry_id,
+			self::META_UPDATE_BROWSER_SETTLED,
+			wp_json_encode( $ids ),
+			$form_id
+		);
 	}
 
 	/**
