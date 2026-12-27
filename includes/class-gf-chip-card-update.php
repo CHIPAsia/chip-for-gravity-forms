@@ -326,6 +326,7 @@ class GF_Chip_Card_Update {
 		gform_delete_meta( $entry_id, GF_Chip_Card_Update_Page::META_RETURN_SETTLED );
 		gform_delete_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_PURCHASE );
 		gform_delete_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_CHECKOUT );
+		gform_delete_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_SETTLED );
 		gform_delete_meta( $entry_id, 'chip_card_update_settling' );
 
 		return add_query_arg(

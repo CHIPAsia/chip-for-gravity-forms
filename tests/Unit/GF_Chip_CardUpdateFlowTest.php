@@ -291,6 +291,44 @@ class GF_Chip_CardUpdateFlowTest extends TestCase {
 		$this->assertSame( 128, strlen( $params['reference'] ) );
 	}
 
+	/**
+	 * A settling purchase carries the authenticated server callback so a
+	 * pending_charge can still be settled if the customer never returns.
+	 */
+	public function test_settling_purchase_carries_the_authenticated_success_callback(): void {
+		$callback = 'https://example.test/?callback=gravityformschip&entry_id=42&chip_cb=token_abc';
+
+		$params = GF_Chip_Card_Update_Flow::build_purchase_params(
+			array(
+				'amount_cents' => 2500,
+				'currency'     => 'MYR',
+				'entry_id'     => 42,
+				'return_url'   => 'https://example.test/return',
+				'callback_url' => $callback,
+			)
+		);
+
+		$this->assertSame( $callback, $params['success_callback'] );
+		$this->assertStringContainsString( 'chip_cb=token_abc', $params['success_callback'] );
+	}
+
+	/**
+	 * A token-only purchase never moves money, so it needs no server callback.
+	 */
+	public function test_token_only_purchase_has_no_success_callback(): void {
+		$params = GF_Chip_Card_Update_Flow::build_purchase_params(
+			array(
+				'amount_cents' => 0,
+				'currency'     => 'MYR',
+				'entry_id'     => 42,
+				'return_url'   => 'https://example.test/return',
+				'callback_url' => 'https://example.test/?callback=gravityformschip&entry_id=42&chip_cb=token_abc',
+			)
+		);
+
+		$this->assertArrayNotHasKey( 'success_callback', $params );
+	}
+
 	// ---------------------------------------------------------------------
 	// THE TAMPER TEST the plan requires.
 	// ---------------------------------------------------------------------
@@ -510,6 +548,22 @@ class GF_Chip_CardUpdateFlowTest extends TestCase {
 
 		$this->assertSame( 'pur_settle', gform_get_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_PURCHASE ) );
 		$this->assertTrue( GF_Chip_Test_Meta::has( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_PURCHASE ) );
+	}
+
+	/**
+	 * A token-only update must not overwrite a pending payment in flight.
+	 */
+	public function test_token_only_update_preserves_pending_status(): void {
+		$this->assertSame(
+			'pending',
+			GF_Chip_Card_Update_Flow::preserve_pending_status( 'active', 'pur_pending' ),
+			'the pending payment must keep the subscription out of the cron chargeable set'
+		);
+	}
+
+	public function test_status_is_unchanged_without_a_pending_payment(): void {
+		$this->assertSame( 'active', GF_Chip_Card_Update_Flow::preserve_pending_status( 'active', '' ) );
+		$this->assertSame( 'on-hold', GF_Chip_Card_Update_Flow::preserve_pending_status( 'on-hold', '' ) );
 	}
 
 	/**

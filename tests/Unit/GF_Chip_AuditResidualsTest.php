@@ -583,6 +583,58 @@ class GF_Chip_AuditResidualsTest extends TestCase {
 	}
 
 	/**
+	 * A pending renewal callback must not revive a cancelled or expired
+	 * subscription either. The path records the settled payment but preserves
+	 * the terminal state the operator set.
+	 */
+	public function test_pending_renewal_settlement_does_not_override_terminal_state(): void {
+		$entry_id = 609;
+		$this->stage_entry( $entry_id );
+
+		GFAPI::set_entry(
+			array(
+				'id'               => $entry_id,
+				'form_id'          => 1,
+				'transaction_type' => '2',
+				'payment_status'   => 'Cancelled',
+				'currency'         => 'MYR',
+				'payment_amount'   => '50.00',
+			)
+		);
+
+		gform_update_meta( $entry_id, 'chip_payment_id', 'pay_original' );
+		gform_update_meta( $entry_id, 'chip_sub_status', 'cancelled' );
+		gform_update_meta( $entry_id, 'chip_pending_payment_id', 'pay_renewal' );
+		gform_update_meta( $entry_id, 'chip_pending_final_cycle', '0' );
+		gform_update_meta( $entry_id, 'chip_pending_early', '0' );
+
+		$entry = array(
+			'id'             => $entry_id,
+			'form_id'        => 1,
+			'currency'       => 'MYR',
+			'payment_status' => 'Cancelled',
+		);
+
+		$addon = $this->make_addon();
+		$addon->complete_payment(
+			$entry,
+			array(
+				'id'             => 'pay_renewal',
+				'type'           => 'complete_payment',
+				'transaction_id' => 'pay_renewal',
+				'entry_id'       => $entry_id,
+				'payment_method' => 'visa',
+				'amount'         => '50.00',
+			)
+		);
+
+		$this->assertSame( 'cancelled', (string) gform_get_meta( $entry_id, 'chip_sub_status' ), 'the terminal state must be preserved' );
+		$this->assertSame( '', (string) gform_get_meta( $entry_id, 'chip_pending_payment_id' ), 'the pending marker must clear' );
+		$this->assertSame( '', (string) gform_get_meta( $entry_id, 'chip_sub_next_payment' ), 'no schedule may be created' );
+		$this->assertSame( 'pay_renewal', (string) rgar( GFAPI::get_entry( $entry_id ), 'transaction_id' ), 'the settled charge is recorded for reconciliation' );
+	}
+
+	/**
 	 * Clearing global settings from a pre-refs install retires the legacy key.
 	 */
 	public function test_clearing_global_settings_retires_a_legacy_company_key(): void {
