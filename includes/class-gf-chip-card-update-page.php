@@ -150,7 +150,11 @@ class GF_Chip_Card_Update_Page {
 
 		gform_update_meta( $entry_id, self::META_RETURN_SETTLED, '1' );
 
-		self::finish_purchase( $entry_id, $recorded );
+		if ( ! self::finish_purchase( $entry_id, $recorded ) ) {
+			// The payment lock was busy and the page told the customer to
+			// retry. Clear the marker so reloading actually retries.
+			gform_delete_meta( $entry_id, self::META_RETURN_SETTLED );
+		}
 
 		return true;
 	}
@@ -653,7 +657,7 @@ class GF_Chip_Card_Update_Page {
 	 *
 	 * @param int    $entry_id    Entry id.
 	 * @param string $purchase_id Purchase id from the redirect.
-	 * @return void
+	 * @return bool True when the payment lock was acquired, false when busy.
 	 */
 	private static function finish_purchase( $entry_id, $purchase_id ) {
 		$lock_name = 'chip_gf_payment_' . $purchase_id;
@@ -662,7 +666,7 @@ class GF_Chip_Card_Update_Page {
 
 		if ( '1' !== (string) $acquired ) {
 			self::render_error( 'busy' );
-			return;
+			return false;
 		}
 
 		try {
@@ -671,6 +675,8 @@ class GF_Chip_Card_Update_Page {
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- releasing the advisory lock above.
 			$GLOBALS['wpdb']->get_results( $GLOBALS['wpdb']->prepare( 'SELECT RELEASE_LOCK(%s)', $lock_name ) );
 		}
+
+		return true;
 	}
 
 	/**

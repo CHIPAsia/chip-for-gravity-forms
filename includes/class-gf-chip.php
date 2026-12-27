@@ -2000,6 +2000,9 @@ class GF_Chip extends GFPaymentAddOn {
 
 		if ( '1' !== (string) $acquired ) {
 			$this->log_debug( __METHOD__ . '(): could not acquire payment lock for entry #' . $entry_id );
+			// Returning null alone is a 200 bypass to Gravity Forms, which
+			// CHIP treats as delivered and never retries. Tell CHIP to retry.
+			status_header( 503 );
 			return null;
 		}
 
@@ -2209,6 +2212,9 @@ class GF_Chip extends GFPaymentAddOn {
 
 		if ( '1' !== (string) $acquired ) {
 			$this->log_debug( __METHOD__ . '(): could not acquire payment lock for entry #' . $entry_id );
+			// Returning null alone is a 200 bypass to Gravity Forms, which
+			// CHIP treats as delivered and never retries. Tell CHIP to retry.
+			status_header( 503 );
 			return null;
 		}
 

@@ -37,6 +37,13 @@ class GF_Chip_CardUpdateCallbackTest extends TestCase {
 	private $purchase_status = 'paid';
 
 	/**
+	 * HTTP status codes passed to status_header() during the test.
+	 *
+	 * @var array
+	 */
+	public $status_headers = array();
+
+	/**
 	 * Set up.
 	 */
 	public function setUp(): void {
@@ -50,6 +57,7 @@ class GF_Chip_CardUpdateCallbackTest extends TestCase {
 		unset( $_SERVER['REQUEST_METHOD'], $_SERVER['HTTP_X_SIGNATURE'] );
 
 		$this->purchase_status = 'paid';
+		$this->status_headers  = array();
 
 		$ref  = new \ReflectionClass( GF_CHIP_API::class );
 		$prop = $ref->getProperty( 'instances' );
@@ -96,6 +104,12 @@ class GF_Chip_CardUpdateCallbackTest extends TestCase {
 		WP_Mock::userFunction( 'esc_html' )->andReturnUsing(
 			function ( $text ) {
 				return (string) $text;
+			}
+		);
+		$test = $this;
+		WP_Mock::userFunction( 'status_header' )->andReturnUsing(
+			function ( $code ) use ( $test ) {
+				$test->status_headers[] = (int) $code;
 			}
 		);
 
@@ -250,6 +264,32 @@ class GF_Chip_CardUpdateCallbackTest extends TestCase {
 			restore_error_handler();
 			ob_end_clean();
 		}
+	}
+
+	/**
+	 * Runs settle_returned_purchase() without letting its HTML page escape the test.
+	 *
+	 * @param int $entry_id Entry id.
+	 * @return bool
+	 */
+	private function call_settle_returned_purchase( $entry_id ) {
+		$method = new \ReflectionMethod( GF_Chip_Card_Update_Page::class, 'settle_returned_purchase' );
+		$method->setAccessible( true );
+
+		ob_start();
+		set_error_handler(
+			function ( $errno, $errstr ) {
+				return false !== strpos( (string) $errstr, 'Cannot modify header information' );
+			}
+		);
+		try {
+			$settled = $method->invoke( null, $entry_id );
+		} finally {
+			restore_error_handler();
+			ob_end_clean();
+		}
+
+		return $settled;
 	}
 
 	/**
@@ -465,7 +505,8 @@ class GF_Chip_CardUpdateCallbackTest extends TestCase {
 
 	/**
 	 * The callback must also refuse to build an action when its per-payment
-	 * lock is unavailable, so it cannot overlap the browser return.
+	 * lock is unavailable, so it cannot overlap the browser return. The
+	 * response must be a retryable non-2xx so CHIP redelivers it.
 	 */
 	public function test_callback_refuses_when_payment_lock_is_busy(): void {
 		$entry_id = 928;
@@ -481,5 +522,51 @@ class GF_Chip_CardUpdateCallbackTest extends TestCase {
 		$addon = GF_Chip::get_instance();
 
 		$this->assertNull( $addon->callback(), 'no callback action may be emitted while the payment lock is busy' );
+		$this->assertSame( array( 503 ), $this->status_headers, 'a busy callback lock must request a CHIP retry' );
+	}
+
+	/**
+	 * The webhook path must also request a retry when its payment lock is busy.
+	 */
+	public function test_webhook_callback_requests_retry_when_payment_lock_is_busy(): void {
+		$entry_id = 929;
+		$this->stage_entry( $entry_id, 'pur_new' );
+		GF_Chip_Test_WPDB::$lock_available = false;
+		$_GET                              = array( 'entry_id' => $entry_id );
+
+		$body = wp_json_encode(
+			array(
+				'id'       => 'pur_new',
+				'status'   => 'paid',
+				'purchase' => array( 'total' => 5000 ),
+			)
+		);
+
+		$addon  = GF_Chip::get_instance();
+		$method = new \ReflectionMethod( $addon, 'process_webhook_payload' );
+		$method->setAccessible( true );
+		$action = $method->invoke( $addon, $body );
+
+		$this->assertNull( $action, 'no webhook action may be emitted while the payment lock is busy' );
+		$this->assertSame( array( 503 ), $this->status_headers, 'a busy webhook lock must request a CHIP retry' );
+	}
+
+	/**
+	 * A busy return lock must clear the settled marker so reloading retries.
+	 */
+	public function test_busy_return_clears_settled_marker_and_reload_settles(): void {
+		$entry_id = 930;
+		$this->stage_entry( $entry_id, 'pur_new' );
+		GF_Chip_Test_WPDB::$lock_available = false;
+
+		$this->assertTrue( $this->call_settle_returned_purchase( $entry_id ) );
+		$this->assertSame( '', (string) gform_get_meta( $entry_id, GF_Chip_Card_Update_Page::META_RETURN_SETTLED ), 'a busy return must not mark the trip settled' );
+		$this->assertSame( '3', (string) gform_get_meta( $entry_id, 'chip_sub_remaining' ), 'no settlement may run while the lock is busy' );
+		$this->assertSame( 'pur_new', (string) gform_get_meta( $entry_id, GF_Chip_Card_Update_Flow::META_UPDATE_PURCHASE ), 'the purchase must remain recorded for the retry' );
+
+		GF_Chip_Test_WPDB::$lock_available = true;
+		$this->assertTrue( $this->call_settle_returned_purchase( $entry_id ) );
+		$this->assertSame( '1', (string) gform_get_meta( $entry_id, GF_Chip_Card_Update_Page::META_RETURN_SETTLED ), 'the retry must mark the trip settled' );
+		$this->assertSame( '2', (string) gform_get_meta( $entry_id, 'chip_sub_remaining' ), 'the retry must consume the settled cycle' );
 	}
 }
