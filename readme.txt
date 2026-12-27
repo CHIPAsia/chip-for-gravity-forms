@@ -3,7 +3,7 @@ Contributors: chipasia, wanzulnet
 Tags: chip, gravity forms, payment, fpx, payment gateway
 Requires at least: 6.3
 Tested up to: 7.2
-Stable tag: 1.6.1
+Stable tag: 1.6.2
 Requires PHP: 7.4
 License: GPLv3
 License URI: http://www.gnu.org/licenses/gpl-3.0.html
@@ -58,8 +58,11 @@ Integrate your Gravity Forms with CHIP as documented in our [API Documentation](
 
 == Changelog ==
 
-= 1.6.1 2026-12-23 =
-* Changed - Bumped the WordPress "Tested up to" value to 7.2 so WordPress Plugin Check reports the plugin as compatible with the current WordPress release.
+= 1.6.2 2026-12-26 =
+* Security - Serialise card-update settlement between the browser return and the CHIP callback with the shared per-payment lock; a callback that cannot acquire the lock returns HTTP 503 so CHIP retries, and a busy return clears its retry marker.
+* Fixed - Card-update purchases now carry an authenticated success_callback, so pending_charge settlements are recorded once even when the callback arrives before the customer returns.
+* Fixed - A token-only card update completing while a pending payment exists preserves the pending state instead of letting renewal cron charge the next cycle prematurely.
+* Changed - Added regression coverage for concurrent callback/browser return settlement and lock-busy callback handling.
 
 [See changelog for all versions](https://github.com/CHIPAsia/chip-for-gravity-forms/releases).
 
